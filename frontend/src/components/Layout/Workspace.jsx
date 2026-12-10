@@ -1,6 +1,6 @@
 import { motion } from 'framer-motion';
 
-export default function Workspace({ leftColumn, rightColumn }) {
+export default function Workspace({ leftColumn, rightColumn, headerAction }) {
   return (
     <div className="min-h-screen bg-bg-deep">
       {/* Header */}
@@ -13,6 +13,7 @@ export default function Workspace({ leftColumn, rightColumn }) {
             </h1>
             <span className="text-xs text-text-dim font-mono ml-2 hidden sm:inline">AI COACH v1.0</span>
           </div>
+          {headerAction}
         </div>
       </header>
 

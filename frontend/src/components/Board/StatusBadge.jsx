@@ -35,24 +35,25 @@ const STATUS_CONFIG = {
   },
 };
 
-export default function StatusBadge({ status, turn, timeoutColor }) {
+export default function StatusBadge({ status, turn, timeoutColor, showTurn = true }) {
   const config = STATUS_CONFIG[status];
   const turnLabel = turn === 'w' ? "White's Turn" : "Black's Turn";
 
   return (
     <div className="flex items-center gap-2">
-      {/* Turn indicator */}
-      <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-bg-surface/60 border border-border-glass">
-        <div className={`w-3 h-3 rounded-full ${turn === 'w' ? 'bg-white' : 'bg-[#1a1a1a] border border-white/30'}`} />
-        <span className="text-sm font-medium text-text-primary font-heading">
-          {status === 'timeout'
-            ? `${timeoutColor === 'w' ? 'White' : 'Black'} Timed Out`
-            : status === 'checkmate'
-              ? `${turn === 'w' ? 'Black' : 'White'} Wins!`
-              : turnLabel
-          }
-        </span>
-      </div>
+      {showTurn && (
+        <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-bg-surface/60 border border-border-glass">
+          <div className={`w-3 h-3 rounded-full ${turn === 'w' ? 'bg-white' : 'bg-[#1a1a1a] border border-white/30'}`} />
+          <span className="text-sm font-medium text-text-primary font-heading">
+            {status === 'timeout'
+              ? `${timeoutColor === 'w' ? 'White' : 'Black'} Timed Out`
+              : status === 'checkmate'
+                ? `${turn === 'w' ? 'Black' : 'White'} Wins!`
+                : turnLabel
+            }
+          </span>
+        </div>
+      )}
 
       {/* Status alert */}
       <AnimatePresence mode="wait">

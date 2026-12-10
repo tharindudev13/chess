@@ -1,6 +1,6 @@
 import { API_BASE } from './utils/constants';
 
-async function post(endpoint, body, customHeaders = {}, timeoutMs = 120000) {
+async function post(endpoint, body, customHeaders = {}, timeoutMs = 300000) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -57,19 +57,48 @@ export function validateHumanMove(fen, move) {
   return post('/validate_human_move', { fen, move });
 }
 
-/** Submit PGN for game review (supports offset & limit pagination) */
-export function reviewGame(pgn, playerColor = null, username = null, offset = null, limit = null) {
+/** Check SQLite for a previously completed review of this PGN. */
+export function reviewGame(pgn, playerColor = null, username = null) {
   const apiKey = localStorage.getItem('gemini_api_key');
   const headers = apiKey ? { 'X-Gemini-API-Key': apiKey } : {};
   const body = { pgn };
   if (playerColor) body.player_color = playerColor;
   if (username) body.username = username;
-  if (offset !== null && offset !== undefined) body.offset = offset;
-  if (limit !== null && limit !== undefined) body.limit = limit;
   return post('/review_game', body, headers);
+}
+
+/** Attach AI coaching to a client-evaluated game and persist the finished review. */
+export function generateCoaching(pgn, moves, playerColor = null, username = null, openingName = null) {
+  const apiKey = localStorage.getItem('gemini_api_key');
+  const headers = apiKey ? { 'X-Gemini-API-Key': apiKey } : {};
+  const body = { pgn, moves };
+  if (playerColor) body.player_color = playerColor;
+  if (username) body.username = username;
+  if (openingName) body.openingName = openingName;
+  return post('/generate_coaching', body, headers);
 }
 
 /** Fetch recent games from Chess.com for a given username */
 export function fetchUserGames(username) {
   return post('/fetch_user_games', { username });
+}
+
+/** Fetch local desktop configuration including saved Gemini API Key */
+export function getConfig() {
+  return fetch(`${API_BASE}/get_config`).then((res) => res.json());
+}
+
+/** Persist Gemini API Key locally on user's desktop */
+export function saveConfig(gemini_api_key) {
+  return post('/save_config', { gemini_api_key });
+}
+
+/** Fetch review history from local SQLite cache */
+export function getReviewHistory() {
+  return fetch(`${API_BASE}/get_review_history`).then((res) => res.json());
+}
+
+/** Fetch list of PGN hashes that have been reviewed (for badge display) */
+export function getCachedHashes() {
+  return fetch(`${API_BASE}/get_cached_hashes`).then((res) => res.json());
 }

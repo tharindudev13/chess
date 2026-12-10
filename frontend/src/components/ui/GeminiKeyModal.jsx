@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Key, ExternalLink, ShieldCheck, Eye, EyeOff, X } from 'lucide-react';
+import { saveConfig } from '../../api';
 
 export default function GeminiKeyModal({ isOpen, onClose, onSuccess }) {
   const [apiKey, setApiKey] = useState(localStorage.getItem('gemini_api_key') || '');
@@ -9,7 +10,7 @@ export default function GeminiKeyModal({ isOpen, onClose, onSuccess }) {
 
   if (!isOpen) return null;
 
-  const handleSave = (e) => {
+  const handleSave = async (e) => {
     e.preventDefault();
     const trimmed = apiKey.trim();
 
@@ -19,6 +20,11 @@ export default function GeminiKeyModal({ isOpen, onClose, onSuccess }) {
     }
 
     localStorage.setItem('gemini_api_key', trimmed);
+    try {
+      await saveConfig(trimmed);
+    } catch (err) {
+      console.warn('Backend config save notice:', err);
+    }
     setError('');
     onSuccess?.(trimmed);
     onClose?.();

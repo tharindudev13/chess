@@ -1,4 +1,4 @@
-export default function PlayerBadge({ color, name, isActive }) {
+export default function PlayerBadge({ color, name, rating, isActive }) {
   return (
     <div className={`flex items-center gap-3 px-3 py-2 rounded-lg transition-all duration-200 ${
       isActive ? 'bg-bg-surface/60 border border-border-glass' : 'opacity-60'
@@ -8,6 +8,9 @@ export default function PlayerBadge({ color, name, isActive }) {
       }`} />
       <span className="text-sm font-semibold text-text-primary font-heading tracking-wide">
         {name}
+        {rating !== null && rating !== undefined && rating !== '' && (
+          <span className="ml-1 text-xs font-medium text-text-muted">({rating})</span>
+        )}
       </span>
       {isActive && (
         <span className="ml-auto text-[10px] font-mono text-accent-green animate-pulse">

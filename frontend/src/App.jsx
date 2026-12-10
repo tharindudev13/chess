@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
+import { ArrowLeft } from 'lucide-react';
 import Workspace from './components/Layout/Workspace';
 import NavTabs from './components/Layout/NavTabs';
 import ChessBoardView from './components/Board/ChessBoardView';
@@ -19,8 +20,13 @@ const TAB_VARIANTS = {
   exit: { opacity: 0, y: -12 },
 };
 
+const ACTIVE_TAB_STORAGE_KEY = 'chess-review-active-tab';
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState('arena');
+  const [activeTab, setActiveTab] = useState(() => {
+    const savedTab = localStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
+    return ['arena', 'terminal', 'review'].includes(savedTab) ? savedTab : 'arena';
+  });
   const [evaluation, setEvaluation] = useState(null);
   const [hintSquares, setHintSquares] = useState(null);
   const [moveBadge, setMoveBadge] = useState(null);
@@ -46,6 +52,10 @@ export default function App() {
 
   // Restrict "Next Move" tab strictly to username "tharindudev"
   const showNextMove = linkedUsername.trim().toLowerCase() === 'tharindudev';
+
+  useEffect(() => {
+    localStorage.setItem(ACTIVE_TAB_STORAGE_KEY, activeTab);
+  }, [activeTab]);
 
   // Automatically fall back to arena if user loses authorization for terminal
   useEffect(() => {
@@ -136,57 +146,75 @@ export default function App() {
   const currentStatus = gameOverReason === 'timeout' ? 'timeout' : gameStatus();
   const currentTurn = turn();
   const isOver = isGameOver() || gameOverReason === 'timeout';
+  const getPlayerDisplay = (color) => {
+    const savedPlayer = activeTab === 'review'
+      ? reviewPlayers[color === 'w' ? 'white' : 'black']
+      : null;
+    if (typeof savedPlayer === 'string') return { name: savedPlayer, rating: null };
+    return {
+      name: savedPlayer?.name || (color === 'w' ? 'White' : 'Black'),
+      rating: savedPlayer?.rating ?? null,
+    };
+  };
+  const topPlayerColor = boardOrientation === 'black' ? 'w' : 'b';
+  const bottomPlayerColor = boardOrientation === 'black' ? 'b' : 'w';
+  const topPlayer = getPlayerDisplay(topPlayerColor);
+  const bottomPlayer = getPlayerDisplay(bottomPlayerColor);
 
   return (
     <>
       <ToastContainer />
       <Workspace
+        headerAction={activeTab === 'review' && (
+          <button
+            type="button"
+            onClick={() => handleTabChange('arena')}
+            className="flex items-center gap-1.5 rounded-md border border-[#2e2e2e] bg-[#1e1e1e] px-2.5 py-1.5 text-xs font-medium text-[#d4d4d8] transition-colors hover:bg-[#262626] hover:text-[#f3f4f6]"
+          >
+            <ArrowLeft size={14} />
+            Back
+          </button>
+        )}
         leftColumn={
           <>
             {/* Status Badge */}
-            <StatusBadge
+            {/* <StatusBadge
               status={currentStatus}
               turn={currentTurn}
               timeoutColor={timeoutColor}
-            />
+              showTurn={activeTab !== 'review'}
+            /> */}
 
-            {/* Board + Eval Bar */}
-            <div className="flex gap-3 items-stretch">
-              <EvalBar evaluation={evaluation} boardOrientation={boardOrientation} />
-              <div className="flex-1">
-                <ChessBoardView
-                  fen={fen}
-                  onPieceDrop={handlePieceDrop}
-                  boardOrientation={boardOrientation}
-                  getLegalMoves={getLegalMoves}
-                  hintSquares={hintSquares}
-                  lastMove={lastMove}
-                  moveBadge={activeTab === 'review' ? moveBadge : null}
-                  allowMoves={!isOver}
-                  turn={currentTurn}
-                />
-              </div>
-            </div>
-
-            {/* Player Badges */}
             <div className="flex flex-col gap-1.5">
               <PlayerBadge
-                color={boardOrientation === 'black' ? 'w' : 'b'}
-                name={
-                  (boardOrientation === 'black'
-                    ? (activeTab === 'review' && reviewPlayers.white) || 'White'
-                    : (activeTab === 'review' && reviewPlayers.black) || 'Black')
-                }
-                isActive={currentTurn === (boardOrientation === 'black' ? 'w' : 'b') && !isOver}
+                color={topPlayerColor}
+                name={topPlayer.name}
+                rating={topPlayer.rating}
+                isActive={activeTab !== 'review' && currentTurn === topPlayerColor && !isOver}
               />
+              {/* Board + Eval Bar */}
+              <div className="flex items-stretch gap-3">
+                <EvalBar evaluation={evaluation} boardOrientation={boardOrientation} />
+                <div className="min-w-0 flex-1">
+                  <ChessBoardView
+                    fen={fen}
+                    onPieceDrop={handlePieceDrop}
+                    boardOrientation={boardOrientation}
+                    getLegalMoves={getLegalMoves}
+                    hintSquares={hintSquares}
+                    lastMove={lastMove}
+                    moveBadge={activeTab === 'review' ? moveBadge : null}
+                    allowMoves={!isOver}
+                    showAnimations={activeTab !== 'review'}
+                    turn={currentTurn}
+                  />
+                </div>
+              </div>
               <PlayerBadge
-                color={boardOrientation === 'black' ? 'b' : 'w'}
-                name={
-                  (boardOrientation === 'black'
-                    ? (activeTab === 'review' && reviewPlayers.black) || 'Black'
-                    : (activeTab === 'review' && reviewPlayers.white) || 'White')
-                }
-                isActive={currentTurn === (boardOrientation === 'black' ? 'b' : 'w') && !isOver}
+                color={bottomPlayerColor}
+                name={bottomPlayer.name}
+                rating={bottomPlayer.rating}
+                isActive={activeTab !== 'review' && currentTurn === bottomPlayerColor && !isOver}
               />
             </div>
           </>
@@ -194,11 +222,13 @@ export default function App() {
         rightColumn={
           <>
             {/* Tab Navigation */}
-            <NavTabs
-              activeTab={activeTab}
-              onTabChange={handleTabChange}
-              showNextMove={showNextMove}
-            />
+            {activeTab !== 'review' && (
+              <NavTabs
+                activeTab={activeTab}
+                onTabChange={handleTabChange}
+                showNextMove={showNextMove}
+              />
+            )}
 
             {/* Tab Content */}
             <AnimatePresence mode="wait">

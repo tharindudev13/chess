@@ -107,15 +107,17 @@ export default function NextMoveTerminal({ fen: externalFen, onLoadFen, onOrient
   // ──────────────────────────────────────────────
   // Suggest: Get engine move for current position
   // ──────────────────────────────────────────────
-  const runSuggest = useCallback(async () => {
+  const runSuggest = useCallback(async (overrideFen, overrideColor) => {
+    const fenToUse = overrideFen || sessionFen;
+    const colorToUse = overrideColor || playerColor;
     setIsProcessing(true);
     addLine('command', '$ suggest');
-    addLine('info', `> Analyzing position as ${playerColor}...`);
+    addLine('info', `> Analyzing position as ${colorToUse}...`);
 
     try {
       const data = await getEngineSuggestion({
-        fen: sessionFen,
-        color: playerColor,
+        fen: fenToUse,
+        color: colorToUse,
       });
 
       const evalText = data.evaluation?.type === 'mate'
@@ -241,11 +243,19 @@ export default function NextMoveTerminal({ fen: externalFen, onLoadFen, onOrient
     setMoveCount(0);
     onOrientationChange?.(color);
     onLoadFen?.(STARTING_FEN);
-    const oppColor = color === 'black' ? 'White' : 'Black';
-    const oppOpening = color === 'black' ? 'e4, d4' : 'e5, c5';
-    addLine('system', `> Player color set to ${color.charAt(0).toUpperCase() + color.slice(1)}. Session reset and board flipped.`);
-    addLine('info', `> Playing as ${color.toUpperCase()}. Enter ${oppColor}'s move (e.g. ${oppOpening}) to calculate your counter-move.`);
     onHintSquares?.(null);
+
+    if (color === 'white') {
+      // White moves first → immediately suggest the opening move
+      addLine('system', `> Player color set to White. Session reset and board flipped.`);
+      addLine('info', `> Playing as WHITE. Calculating your opening move...`);
+      // Pass explicit FEN and color to avoid stale closure state
+      runSuggest(STARTING_FEN, 'white');
+    } else {
+      // Black waits for opponent → prompt for White's move
+      addLine('system', `> Player color set to Black. Session reset and board flipped.`);
+      addLine('info', `> Playing as BLACK. Enter White's opening move (e.g. e4, d4) to calculate your counter-move.`);
+    }
   };
 
   return (

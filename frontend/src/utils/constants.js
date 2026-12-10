@@ -1,37 +1,64 @@
 // ── API ──
 export const API_BASE = import.meta.env.VITE_API_BASE_URL || 'https://chess-44np.onrender.com';
 
+export const MOVE_QUALITY = Object.freeze({
+  BOOK: 'Book',
+  BRILLIANT: 'Brilliant',
+  GREAT: 'Great',
+  BEST: 'Best',
+  EXCELLENT: 'Excellent',
+  GOOD: 'Good',
+  INACCURACY: 'Inaccuracy',
+  MISS: 'Miss',
+  MISTAKE: 'Mistake',
+  BLUNDER: 'Blunder',
+});
+
+export const MOVE_QUALITIES = Object.freeze(Object.values(MOVE_QUALITY));
+
+const MOVE_QUALITY_BY_NORMALIZED_LABEL = Object.freeze(
+  Object.fromEntries(MOVE_QUALITIES.map((quality) => [quality.toLowerCase(), quality]))
+);
+const MOVE_QUALITY_ALIASES = Object.freeze({
+  best_move: MOVE_QUALITY.BEST,
+  great_move: MOVE_QUALITY.GREAT,
+  good_move: MOVE_QUALITY.GOOD,
+  book_standard: MOVE_QUALITY.BOOK,
+});
+
+export function normalizeMoveQuality(quality) {
+  if (typeof quality !== 'string') return null;
+  const key = quality.trim().toLowerCase().replace(/\s+/g, '_');
+  return MOVE_QUALITY_BY_NORMALIZED_LABEL[key] || MOVE_QUALITY_ALIASES[key] || null;
+}
+
 // ── Move Quality → Color Map ──
 // Maps every quality label the backend can return to a specific hex color
 export const QUALITY_COLORS = {
-  'Brilliant': '#06b6d4',
-  'Great Move': '#3b82f6',
-  'Best Move': '#22c55e',
-  'Excellent': '#10b981',
-  'Good Move': '#84cc16',
-  'Forced': '#64748b',
-  'Book': '#d5a47e',
-  'Book/Standard': '#d5a47e',
-  'Inaccuracy': '#eab308',
-  'Mistake': '#f97316',
-  'Miss': '#f43f5e',
-  'Blunder': '#ef4444',
+  [MOVE_QUALITY.BOOK]: '#a88865',       // Warm tan / book brown
+  [MOVE_QUALITY.BRILLIANT]: '#1baca6',  // Bright teal / cyan
+  [MOVE_QUALITY.GREAT]: '#5c8bb0',      // Steel blue
+  [MOVE_QUALITY.BEST]: '#4ade80',       // Vibrant bright green
+  [MOVE_QUALITY.EXCELLENT]: '#86efac',  // Light mint green
+  [MOVE_QUALITY.GOOD]: '#65a30d',       // Olive / leaf green
+  [MOVE_QUALITY.INACCURACY]: '#f7c631', // Golden yellow
+  [MOVE_QUALITY.MISTAKE]: '#e68a2e',    // Warm orange
+  [MOVE_QUALITY.MISS]: '#ff7769',       // Coral red
+  [MOVE_QUALITY.BLUNDER]: '#ca3431',    // Vivid red
 };
 
 // ── Quality → CSS class suffix ──
 export const QUALITY_CLASS = {
-  'Brilliant': 'brilliant',
-  'Great Move': 'great',
-  'Best Move': 'best',
-  'Excellent': 'excellent',
-  'Good Move': 'good',
-  'Forced': 'forced',
-  'Book': 'book',
-  'Book/Standard': 'book',
-  'Inaccuracy': 'inaccuracy',
-  'Mistake': 'mistake',
-  'Miss': 'miss',
-  'Blunder': 'blunder',
+  [MOVE_QUALITY.BOOK]: 'book',
+  [MOVE_QUALITY.BRILLIANT]: 'brilliant',
+  [MOVE_QUALITY.GREAT]: 'great',
+  [MOVE_QUALITY.BEST]: 'best',
+  [MOVE_QUALITY.EXCELLENT]: 'excellent',
+  [MOVE_QUALITY.GOOD]: 'good',
+  [MOVE_QUALITY.INACCURACY]: 'inaccuracy',
+  [MOVE_QUALITY.MISS]: 'miss',
+  [MOVE_QUALITY.MISTAKE]: 'mistake',
+  [MOVE_QUALITY.BLUNDER]: 'blunder',
 };
 
 // ── Time Control Presets ──

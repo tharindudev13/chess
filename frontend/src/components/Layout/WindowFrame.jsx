@@ -1,17 +1,34 @@
 import { motion } from 'framer-motion';
 
-export default function WindowFrame({ title, icon, variant = 'default', children, actions }) {
+export default function WindowFrame({
+  title,
+  icon,
+  variant = 'default',
+  children,
+  actions,
+  className = '',
+  contentClassName = '',
+}) {
   const isMacTerminal = variant === 'terminal';
+  const isReview = variant === 'review';
 
   return (
     <motion.div
-      className={isMacTerminal ? 'macos-window' : 'glass-panel overflow-hidden'}
+      className={isMacTerminal
+        ? 'macos-window'
+        : isReview
+          ? `overflow-hidden rounded-xl border border-[#2e2e2e] bg-[#161616] ${className}`
+          : `glass-panel overflow-hidden ${className}`}
       initial={{ opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.35, ease: 'easeOut' }}
     >
       {/* Title Bar */}
-      <div className={isMacTerminal ? 'macos-titlebar' : 'flex items-center px-4 py-3 border-b border-border-glass bg-bg-elevated/50'}>
+      <div className={isMacTerminal
+        ? 'macos-titlebar'
+        : isReview
+          ? 'flex flex-shrink-0 items-center border-b border-[#2e2e2e] bg-[#1e1e1e] px-4 py-3'
+          : 'flex items-center px-4 py-3 border-b border-border-glass bg-bg-elevated/50'}>
         {isMacTerminal && (
           <div className="flex items-center gap-[6px] mr-3">
             <span className="traffic-light traffic-red" />
@@ -40,7 +57,7 @@ export default function WindowFrame({ title, icon, variant = 'default', children
       </div>
 
       {/* Content */}
-      <div className={isMacTerminal ? 'bg-bg-terminal' : ''}>
+      <div className={`${isMacTerminal ? 'bg-bg-terminal' : ''} ${contentClassName}`}>
         {children}
       </div>
     </motion.div>

@@ -1,5 +1,7 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { Chess } from 'chess.js';
+import { MOVE_QUALITY, QUALITY_COLORS } from '../../utils/constants';
 import {
   Rocket,
   FileText,
@@ -13,55 +15,389 @@ import {
   SkipForward,
   Volume2,
   VolumeX,
-  Trophy,
   BarChart2,
   Sparkles,
 } from 'lucide-react';
 import WindowFrame from '../Layout/WindowFrame';
 import MoveTimeline from './MoveTimeline';
 import CoachCommentary from './CoachCommentary';
+import EvaluationGraph from './EvaluationGraph';
+import GameResultModal from './GameResultModal';
 import SkeletonLoader from '../ui/SkeletonLoader';
 import GeminiKeyModal from '../ui/GeminiKeyModal';
-import { reviewGame, fetchUserGames } from '../../api';
+import { reviewGame, generateCoaching, fetchUserGames, getConfig, getCachedHashes } from '../../api';
+import {
+  analyzeGamePgn,
+  evaluateFen,
+  terminateStockfishWorker,
+} from '../../utils/stockfishAnalyzer';
+
+// SHA-256 hash helper using Web Crypto API (matches backend's hashlib.sha256)
+async function sha256(text) {
+  const encoder = new TextEncoder();
+  const data = encoder.encode(text);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+  const hashArray = Array.from(new Uint8Array(hashBuffer));
+  return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+}
 
 const SAMPLE_PGN = `1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 6. Re1 b5 7. Bb3 d6 8. c3 O-O`;
+const REVIEW_STORAGE_KEY = 'chess-active-review-v1';
+
+function loadSavedReview() {
+  const savedReview = localStorage.getItem(REVIEW_STORAGE_KEY);
+  if (!savedReview) return null;
+
+  try {
+    const parsedReview = JSON.parse(savedReview);
+    if (Array.isArray(parsedReview.reviews) && parsedReview.reviews.length > 0 && parsedReview.pgn) {
+      return parsedReview;
+    }
+  } catch (restoreError) {
+    console.warn('Saved review could not be restored:', restoreError);
+  }
+  localStorage.removeItem(REVIEW_STORAGE_KEY);
+  return null;
+}
 
 const QUALITY_CATEGORIES = [
-  { key: 'Brilliant', label: 'Brilliant (!!)', color: 'text-cyan-400', bg: 'bg-cyan-500/20', border: 'border-cyan-500/30' },
-  { key: 'Great Move', label: 'Great (!)', color: 'text-blue-400', bg: 'bg-blue-500/20', border: 'border-blue-500/30' },
-  { key: 'Best Move', label: 'Best Move (★)', color: 'text-emerald-400', bg: 'bg-emerald-500/20', border: 'border-emerald-500/30' },
-  { key: 'Excellent', label: 'Excellent', color: 'text-emerald-300', bg: 'bg-emerald-600/20', border: 'border-emerald-600/30' },
-  { key: 'Good Move', label: 'Good Move', color: 'text-lime-400', bg: 'bg-lime-500/20', border: 'border-lime-500/30' },
-  { key: 'Forced', label: 'Forced (➔)', color: 'text-slate-400', bg: 'bg-slate-500/20', border: 'border-slate-500/30' },
-  { key: 'Book', label: 'Book (📖)', color: 'text-amber-500', bg: 'bg-amber-800/20', border: 'border-amber-800/30' },
-  { key: 'Inaccuracy', label: 'Inaccuracy (?)', color: 'text-yellow-400', bg: 'bg-yellow-500/20', border: 'border-yellow-500/30' },
-  { key: 'Mistake', label: 'Mistake (?)', color: 'text-orange-400', bg: 'bg-orange-500/20', border: 'border-orange-500/30' },
-  { key: 'Miss', label: 'Miss (✖)', color: 'text-rose-400', bg: 'bg-rose-500/20', border: 'border-rose-500/30' },
-  { key: 'Blunder', label: 'Blunder (??)', color: 'text-red-500', bg: 'bg-red-600/20', border: 'border-red-600/30' },
+  { key: MOVE_QUALITY.BOOK, label: 'Book' },
+  { key: MOVE_QUALITY.BRILLIANT, label: 'Brilliant' },
+  { key: MOVE_QUALITY.GREAT, label: 'Great' },
+  { key: MOVE_QUALITY.BEST, label: 'Best' },
+  { key: MOVE_QUALITY.EXCELLENT, label: 'Excellent' },
+  { key: MOVE_QUALITY.GOOD, label: 'Good' },
+  { key: MOVE_QUALITY.INACCURACY, label: 'Inaccuracy' },
+  { key: MOVE_QUALITY.MISS, label: 'Miss' },
+  { key: MOVE_QUALITY.MISTAKE, label: 'Mistake' },
+  { key: MOVE_QUALITY.BLUNDER, label: 'Blunder' },
 ];
 
+function getGameMetadata(pgn, playerColor, gameDetails, summary) {
+  const chess = new Chess();
+  chess.loadPgn(pgn);
+  const headers = chess.header();
+  const getPgnElo = (tag) => pgn.match(new RegExp(`\\[${tag}\\s+"(\\d+)"\\]`))?.[1];
+  const whiteElo = getPgnElo('WhiteElo') || headers.WhiteElo;
+  const blackElo = getPgnElo('BlackElo') || headers.BlackElo;
+  const whiteMatchRating = gameDetails?.white?.rating ?? gameDetails?.white_rating;
+  const blackMatchRating = gameDetails?.black?.rating ?? gameDetails?.black_rating;
+  const color = playerColor === 'black' || gameDetails?.user_is_white === false ? 'black' : 'white';
+  const result = headers.Result || '*';
+  const declaredOutcome = gameDetails?.user_outcome
+    || (result === '1/2-1/2' ? 'draw' : null);
+  const winnerColor = result === '1-0'
+    ? 'white'
+    : result === '0-1'
+      ? 'black'
+      : declaredOutcome === 'win'
+        ? color
+        : declaredOutcome === 'loss'
+          ? color === 'white' ? 'black' : 'white'
+          : null;
+  const userOutcome = declaredOutcome
+    || (winnerColor ? (winnerColor === color ? 'win' : 'loss') : null);
+  const resultLabel = winnerColor
+    ? `${winnerColor === 'white' ? 'White' : 'Black'} Won`
+    : result === '1/2-1/2' || userOutcome === 'draw'
+      ? 'Draw'
+      : 'Game Complete';
+  const rawReason = gameDetails?.reason_text || headers.Termination || '';
+  const reasonLower = rawReason.toLowerCase();
+  let reason = '';
+  if (reasonLower.includes('checkmate')) reason = 'by Checkmate';
+  else if (reasonLower.includes('resign')) reason = 'by Resignation';
+  else if (reasonLower.includes('time') || reasonLower.includes('timeout')) reason = 'on Time';
+  else if (reasonLower.includes('stalemate')) reason = 'by Stalemate';
+  else if (reasonLower.includes('repetition')) reason = 'by Repetition';
+  else if (reasonLower.includes('agreement')) reason = 'by Agreement';
+  else if (rawReason && reasonLower !== 'normal') {
+    reason = `by ${rawReason.replace(/^(won|lost|drawn?)\s+(by|on)\s+/i, '')}`;
+  }
+
+  const ratingText = color === 'white'
+    ? whiteElo || whiteMatchRating
+    : blackElo || blackMatchRating;
+  const rawRatingChange = color === 'white'
+    ? headers.WhiteRatingDiff || headers.WhiteRatingChange || gameDetails?.white_rating_change
+    : headers.BlackRatingDiff || headers.BlackRatingChange || gameDetails?.black_rating_change;
+  const parsedRating = Number(ratingText);
+  const parsedRatingChange = Number(rawRatingChange);
+  const getPlayerRating = (headerRating, metadataRating) => {
+    const rating = headerRating || metadataRating;
+    return rating !== undefined && rating !== null && rating !== ''
+      && Number.isFinite(Number(rating)) ? rating : null;
+  };
+  const getPlayerName = (headerName, matchPlayer, summaryName, fallback) => (
+    headerName
+    || (typeof matchPlayer === 'string' ? matchPlayer : matchPlayer?.username || matchPlayer?.name)
+    || summaryName
+    || fallback
+  );
+  const players = {
+    white: {
+      name: getPlayerName(headers.White, gameDetails?.white, summary?.white_player, 'White'),
+      rating: getPlayerRating(whiteElo, whiteMatchRating),
+    },
+    black: {
+      name: getPlayerName(headers.Black, gameDetails?.black, summary?.black_player, 'Black'),
+      rating: getPlayerRating(blackElo, blackMatchRating),
+    },
+  };
+
+  return {
+    resultLabel,
+    reason,
+    userOutcome,
+    rating: ratingText !== undefined && ratingText !== null && ratingText !== ''
+      && Number.isFinite(parsedRating) ? parsedRating : null,
+    ratingChange: rawRatingChange !== undefined && rawRatingChange !== null && rawRatingChange !== ''
+      && Number.isFinite(parsedRatingChange) ? parsedRatingChange : null,
+    playerColor: color,
+    players,
+  };
+}
+
+// Extracted component for game list items — allows hooks (useState/useEffect) per item
+function GameListItem({ g, cachedHashes, onSelect }) {
+  const [gameHash, setGameHash] = useState(null);
+
+  useEffect(() => {
+    let normalizedPgn = g.pgn;
+    if (!normalizedPgn.startsWith('[')) {
+      normalizedPgn = `[Event "Review"]\n[Result "*"]\n\n${normalizedPgn}`;
+    }
+    sha256(normalizedPgn).then(setGameHash);
+  }, [g.pgn]);
+
+  const isReviewed = gameHash && cachedHashes.has(gameHash);
+
+  return (
+    <div
+      onClick={() => onSelect(g)}
+      className={`group flex items-center justify-between p-2.5 rounded-xl bg-bg-surface/80 hover:bg-accent-cyan/10 border cursor-pointer transition-all duration-200 ${isReviewed ? 'border-accent-green/30 bg-accent-green/5' : 'border-border-glass hover:border-accent-cyan/30'}`}
+    >
+      <div className="flex flex-col gap-1 min-w-0 pr-2">
+        <div className="flex items-center gap-2">
+          <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-accent-cyan font-heading font-semibold uppercase tracking-wider">
+            {g.time_class || 'Match'}
+          </span>
+          <span className={`text-[11px] font-medium truncate ${g.user_outcome === 'win' ? 'text-emerald-400' : g.user_outcome === 'loss' ? 'text-rose-400' : 'text-text-muted'}`}>
+            {g.reason_text}
+          </span>
+          {isReviewed && (
+            <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-accent-green/15 text-accent-green font-heading font-bold uppercase tracking-widest border border-accent-green/25 flex items-center gap-1">
+              ⚡ Reviewed
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-3 text-xs text-text-primary truncate">
+          <span className={`flex items-center gap-1.5 truncate ${g.user_is_white ? 'font-bold text-white' : 'text-text-muted'}`}>
+            <span className="w-2.5 h-2.5 rounded-sm bg-white border border-white/40 flex-shrink-0" />
+            {g.white} <span className="text-[10px] text-text-dim">({g.white_rating})</span>
+          </span>
+          <span className="text-text-dim">vs</span>
+          <span className={`flex items-center gap-1.5 truncate ${!g.user_is_white ? 'font-bold text-white' : 'text-text-muted'}`}>
+            <span className="w-2.5 h-2.5 rounded-sm bg-[#3a3a3a] border border-white/20 flex-shrink-0" />
+            {g.black} <span className="text-[10px] text-text-dim">({g.black_rating})</span>
+          </span>
+        </div>
+      </div>
+      <div className="flex items-center gap-2 flex-shrink-0">
+        {g.user_outcome === 'win' && (
+          <span className="w-6 h-6 rounded-md flex items-center justify-center bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 font-mono font-bold text-sm shadow-sm" title="Won">+</span>
+        )}
+        {g.user_outcome === 'loss' && (
+          <span className="w-6 h-6 rounded-md flex items-center justify-center bg-rose-500/20 text-rose-400 border border-rose-500/40 font-mono font-bold text-sm shadow-sm" title="Lost">-</span>
+        )}
+        {g.user_outcome === 'draw' && (
+          <span className="w-6 h-6 rounded-md flex items-center justify-center bg-slate-500/20 text-slate-300 border border-slate-500/40 font-mono font-bold text-sm shadow-sm" title="Draw">=</span>
+        )}
+        <button className={`px-2.5 py-1 rounded-lg border font-heading font-semibold text-xs tracking-wider uppercase transition-all duration-200 ${isReviewed ? 'bg-accent-green/15 border-accent-green/30 text-accent-green group-hover:bg-accent-green group-hover:text-[#161512]' : 'bg-accent-cyan/10 border-accent-cyan/20 text-accent-cyan group-hover:bg-accent-cyan group-hover:text-[#161512]'}`}>
+          {isReviewed ? '⚡ View' : 'Review'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChange, onPlayersChange, onUsernameChange, addToast }) {
-  const [pgn, setPgn] = useState('');
-  const [reviews, setReviews] = useState(null);
-  const [summary, setSummary] = useState(null);
-  const [viewMode, setViewMode] = useState('overview'); // 'overview' | 'moves'
-  const [selectedMoveIndex, setSelectedMoveIndex] = useState(null);
+  const [savedReview] = useState(loadSavedReview);
+  const [pgn, setPgn] = useState(savedReview?.pgn || '');
+  const [reviews, setReviews] = useState(savedReview?.reviews || null);
+  const [summary, setSummary] = useState(savedReview?.summary || null);
+  const [openingName, setOpeningName] = useState(savedReview?.openingName || null);
+  const [gameMetadata, setGameMetadata] = useState(savedReview?.gameMetadata || null);
+  const [evaluationGraph, setEvaluationGraph] = useState(savedReview?.evaluationGraph || null);
+  const [isLoadingGraph, setIsLoadingGraph] = useState(false);
+  const [viewMode, setViewMode] = useState(savedReview?.viewMode === 'moves' ? 'moves' : 'overview');
+  const [selectedMoveIndex, setSelectedMoveIndex] = useState(
+    savedReview
+      ? Math.max(0, Math.min(savedReview.selectedMoveIndex || 0, savedReview.reviews.length - 1))
+      : null
+  );
+  const [showResultPopup, setShowResultPopup] = useState(Boolean(savedReview?.showResultPopup));
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState(null);
-  const [progress, setProgress] = useState({ current: 0, total: 0, percentage: 0 });
+  const [progress, setProgress] = useState({ current: 0, total: 0, stage: 'cache' });
+  const reviewAbortController = useRef(null);
+  const graphAbortController = useRef(null);
 
   // ── Speech / TTS Audio State ──
   const [isMuted, setIsMuted] = useState(false);
 
-  // ── Chess.com Linking State ──
+  // ── Chess.com Linking & Pagination State ──
   const [chesscomUser, setChesscomUser] = useState(localStorage.getItem('chesscom_username') || '');
   const [usernameInput, setUsernameInput] = useState(localStorage.getItem('chesscom_username') || '');
   const [recentGames, setRecentGames] = useState([]);
   const [isFetchingGames, setIsFetchingGames] = useState(false);
+  const [currentPage, setCurrentPage] = useState(1);
+  const GAMES_PER_PAGE = 10;
 
   // ── Gemini Key Modal State ──
   const [showKeyModal, setShowKeyModal] = useState(false);
   const [pendingPgn, setPendingPgn] = useState(null);
+
+  // ── Review Cache State ──
+  const [cachedHashes, setCachedHashes] = useState(new Set());
+
+  useEffect(() => () => {
+    reviewAbortController.current?.abort();
+    reviewAbortController.current = null;
+    graphAbortController.current?.abort();
+    graphAbortController.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!savedReview) return;
+    onOrientationChange?.(savedReview.gameMetadata?.playerColor || 'white');
+    if (
+      savedReview.summary
+      || savedReview.gameMetadata?.players
+      || savedReview.whiteElo != null
+      || savedReview.blackElo != null
+    ) {
+      const savedWhite = savedReview.gameMetadata?.players?.white;
+      const savedBlack = savedReview.gameMetadata?.players?.black;
+      onPlayersChange?.({
+        white: {
+          name: savedWhite?.name || savedReview.summary?.white_player || 'White',
+          rating: savedWhite?.rating ?? savedReview.whiteElo ?? null,
+        },
+        black: {
+          name: savedBlack?.name || savedReview.summary?.black_player || 'Black',
+          rating: savedBlack?.rating ?? savedReview.blackElo ?? null,
+        },
+      });
+    }
+    const savedMove = savedReview.reviews[selectedMoveIndex];
+    if (savedMove) {
+      onLoadFen?.(savedMove.fen);
+      onLoadBadge?.({ square: savedMove.to_square, quality: savedMove.quality });
+    }
+  }, [savedReview, selectedMoveIndex, onLoadFen, onLoadBadge, onOrientationChange, onPlayersChange]);
+
+  useEffect(() => {
+    if (!reviews?.length || !pgn) return;
+    localStorage.setItem(REVIEW_STORAGE_KEY, JSON.stringify({
+      pgn,
+      reviews,
+      summary,
+      openingName,
+      gameMetadata,
+      whiteElo: gameMetadata?.players?.white?.rating ?? null,
+      blackElo: gameMetadata?.players?.black?.rating ?? null,
+      evaluationGraph,
+      selectedMoveIndex,
+      viewMode,
+      showResultPopup,
+    }));
+  }, [
+    pgn,
+    reviews,
+    summary,
+    openingName,
+    gameMetadata,
+    evaluationGraph,
+    selectedMoveIndex,
+    viewMode,
+    showResultPopup,
+  ]);
+
+  useEffect(() => {
+    const graphHasMoveHints = Array.isArray(evaluationGraph)
+      && Boolean(reviews?.length)
+      && evaluationGraph.length === reviews.length
+      && evaluationGraph.every((point) => (
+        Object.prototype.hasOwnProperty.call(point, 'bestMove')
+        && Object.prototype.hasOwnProperty.call(point, 'playedMove')
+      ));
+    if (!reviews?.length || graphHasMoveHints) return undefined;
+    const controller = new AbortController();
+    graphAbortController.current?.abort();
+    graphAbortController.current = controller;
+    setIsLoadingGraph(true);
+
+    const loadEvaluations = async () => {
+      try {
+        const game = new Chess();
+        game.loadPgn(pgn);
+        const history = game.history({ verbose: true });
+        const board = new Chess(history[0]?.before || game.fen());
+        const positionEvaluations = [];
+        const playedMoves = [];
+
+        for (const move of history) {
+          if (controller.signal.aborted) return;
+          positionEvaluations.push(await evaluateFen(board.fen(), 8, controller.signal));
+          playedMoves.push(`${move.from}${move.to}${move.promotion || ''}`);
+          const playedMove = board.move({
+            from: move.from,
+            to: move.to,
+            promotion: move.promotion,
+          });
+          if (!playedMove) throw new Error(`Could not replay move ${move.san} for the evaluation graph.`);
+        }
+
+        positionEvaluations.push(await evaluateFen(board.fen(), 8, controller.signal));
+        const points = reviews.map((move, moveIndex) => ({
+          moveIndex,
+          evalCp: positionEvaluations[moveIndex + 1].evalCp,
+          bestMove: positionEvaluations[moveIndex].bestMove,
+          playedMove: playedMoves[moveIndex],
+        }));
+        if (!controller.signal.aborted) setEvaluationGraph(points);
+      } catch (graphError) {
+        if (graphError.name !== 'AbortError') {
+          console.warn('Evaluation graph could not be prepared:', graphError);
+        }
+      } finally {
+        if (graphAbortController.current === controller) {
+          graphAbortController.current = null;
+          terminateStockfishWorker();
+          setIsLoadingGraph(false);
+        }
+      }
+    };
+
+    const evaluationTimer = window.setTimeout(loadEvaluations, 0);
+    return () => {
+      window.clearTimeout(evaluationTimer);
+      controller.abort();
+    };
+  }, [reviews, evaluationGraph, pgn]);
+
+  useEffect(() => {
+    if (selectedMoveIndex === null || !reviews?.[selectedMoveIndex]) return;
+    const move = reviews[selectedMoveIndex];
+    const position = evaluationGraph?.[selectedMoveIndex];
+    onLoadBadge?.({
+      square: move.to_square,
+      quality: move.quality,
+      bestMove: position?.bestMove,
+      playedMove: position?.playedMove,
+    });
+  }, [evaluationGraph, selectedMoveIndex, reviews, onLoadBadge]);
 
   // Client-side Text-to-Speech (Web Speech API)
   const speakExplanation = useCallback((text) => {
@@ -78,123 +414,148 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
     }
   }, [isMuted]);
 
+  // Sync desktop config on mount
+  useEffect(() => {
+    getConfig().then((data) => {
+      if (data?.gemini_api_key) {
+        localStorage.setItem('gemini_api_key', data.gemini_api_key);
+      }
+    }).catch((err) => console.warn('Config fetch notice:', err));
+
+    // Load cached review hashes for badge display
+    getCachedHashes().then((data) => {
+      if (data?.hashes) setCachedHashes(new Set(data.hashes));
+    }).catch(() => { });
+  }, []);
+
+  const loadUserGames = useCallback(async (user) => {
+    if (!user || !user.trim()) return;
+    setIsFetchingGames(true);
+    try {
+      const data = await fetchUserGames(user.trim());
+      setRecentGames(data.games || []);
+      setCurrentPage(1);
+    } catch (err) {
+      addToast?.(`Chess.com games: ${err.message}`, 'error');
+    } finally {
+      setIsFetchingGames(false);
+    }
+  }, [addToast]);
+
+  useEffect(() => {
+    if (chesscomUser) {
+      loadUserGames(chesscomUser);
+    }
+  }, [chesscomUser, loadUserGames]);
+
   const handleLinkAccount = async (e) => {
     e?.preventDefault();
     const cleanUsername = usernameInput.trim();
     if (!cleanUsername) return;
 
-    setIsFetchingGames(true);
-    try {
-      const data = await fetchUserGames(cleanUsername);
-      setRecentGames(data.games || []);
-      setChesscomUser(cleanUsername);
-      localStorage.setItem('chesscom_username', cleanUsername);
-      onUsernameChange?.(cleanUsername);
-      addToast?.(`Linked Chess.com account: ${cleanUsername}`, 'success');
-    } catch (err) {
-      addToast?.(err.message || 'Failed to fetch games for user', 'error');
-    } finally {
-      setIsFetchingGames(false);
-    }
+    localStorage.setItem('chesscom_username', cleanUsername);
+    setChesscomUser(cleanUsername);
+    onUsernameChange?.(cleanUsername);
+    loadUserGames(cleanUsername);
+    addToast?.(`Linked Chess.com account: ${cleanUsername}`, 'success');
   };
 
   const handleUnlinkAccount = () => {
     setChesscomUser('');
     setUsernameInput('');
     setRecentGames([]);
+    setCurrentPage(1);
     localStorage.removeItem('chesscom_username');
     onUsernameChange?.('');
     addToast?.('Unlinked Chess.com account', 'info');
   };
 
-  // Execute Game Review in Chunked Batches (10 moves per request)
-  const executeReview = useCallback(async (pgnToReview, playerColorPreference = null) => {
+  // Execute Full Single-Pass Game Review for Desktop (Full Game at Once)
+  const executeReview = useCallback(async (pgnToReview, playerColorPreference = null, gameDetails = null) => {
+    reviewAbortController.current?.abort();
+    graphAbortController.current?.abort();
+    const abortController = new AbortController();
+    reviewAbortController.current = abortController;
+    localStorage.removeItem(REVIEW_STORAGE_KEY);
+
     setIsLoading(true);
     setError(null);
     setReviews(null);
     setSummary(null);
+    setOpeningName(null);
+    setGameMetadata(null);
+    setEvaluationGraph(null);
     setSelectedMoveIndex(null);
-    setProgress({ current: 0, total: 0, percentage: 0 });
-
-    const CHUNK_SIZE = 10;
-    let offset = 0;
-    let hasMore = true;
-    let accumulatedReviews = [];
-    let latestSummary = null;
-    let orientationSet = false;
+    setShowResultPopup(false);
+    setProgress({ current: 0, total: 0, stage: 'cache' });
 
     try {
-      while (hasMore) {
-        let data = null;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            data = await reviewGame(
-              pgnToReview.trim(),
-              playerColorPreference,
-              chesscomUser,
-              offset,
-              CHUNK_SIZE
-            );
-            break;
-          } catch (chunkErr) {
-            if (attempt === 2) throw chunkErr;
-            await new Promise((resolve) => setTimeout(resolve, 800));
-          }
-        }
+      let data = await reviewGame(pgnToReview.trim(), playerColorPreference, chesscomUser);
+      if (abortController.signal.aborted) return;
 
-        const newChunk = data.reviews || [];
-        accumulatedReviews = [...accumulatedReviews, ...newChunk];
-        latestSummary = data.summary || latestSummary;
-
-        const totalMoves = data.total_moves || accumulatedReviews.length;
-        const currentCount = accumulatedReviews.length;
-        const pct = totalMoves > 0 ? Math.min(100, Math.round((currentCount / totalMoves) * 100)) : 100;
-
-        setProgress({ current: currentCount, total: totalMoves, percentage: pct });
-        setReviews([...accumulatedReviews]);
-        setSummary(latestSummary);
-
-        if (!orientationSet) {
-          orientationSet = true;
-          setViewMode('overview'); // Open Game Overview on 1st chunk arrival
-          const color = data.player_color || 'white';
-          onOrientationChange?.(color);
-          if (latestSummary) {
-            onPlayersChange?.({
-              white: latestSummary.white_player || 'White',
-              black: latestSummary.black_player || 'Black',
-            });
-          }
-          if (accumulatedReviews.length > 0) {
-            setSelectedMoveIndex(0);
-            onLoadFen?.(accumulatedReviews[0].fen);
-            onLoadBadge?.({
-              square: accumulatedReviews[0].to_square,
-              quality: accumulatedReviews[0].quality,
-            });
-          }
-        }
-
-        hasMore = data.has_more;
-        offset += newChunk.length;
-        if (newChunk.length === 0) break;
+      if (!data.cached) {
+        const analysis = await analyzeGamePgn(
+          pgnToReview.trim(),
+          (current, total) => setProgress({ current, total, stage: 'analysis' }),
+          abortController.signal
+        );
+        if (abortController.signal.aborted) return;
+        setOpeningName(analysis.openingName);
+        setProgress({ current: analysis.moves.length, total: analysis.moves.length, stage: 'coaching' });
+        data = await generateCoaching(
+          pgnToReview.trim(),
+          analysis.moves,
+          playerColorPreference,
+          chesscomUser,
+          analysis.openingName
+        );
       }
+
+      if (abortController.signal.aborted) return;
+      setReviews(data.reviews || []);
+      setSummary(data.summary || null);
+      setOpeningName(data.openingName || null);
+      const color = data.player_color || playerColorPreference || 'white';
+      const metadata = getGameMetadata(pgnToReview.trim(), color, gameDetails, data.summary);
+      setGameMetadata(metadata);
+      setViewMode('overview'); // Open Game Overview
+
+      onOrientationChange?.(color);
+      onPlayersChange?.(metadata.players);
+
+      if (data.reviews?.length > 0) {
+        setSelectedMoveIndex(0);
+        setShowResultPopup(data.reviews.length === 1);
+        onLoadFen?.(data.reviews[0].fen);
+        onLoadBadge?.({
+          square: data.reviews[0].to_square,
+          quality: data.reviews[0].quality,
+        });
+      }
+
+      // Show cached toast and refresh cached hashes
+      if (data.cached) {
+        addToast?.('Loaded from cache ⚡ Instant review!', 'success');
+      }
+      getCachedHashes().then((d) => {
+        if (d?.hashes) setCachedHashes(new Set(d.hashes));
+      }).catch(() => { });
     } catch (err) {
+      if (abortController.signal.aborted) return;
       if (err.status === 401 || err.message?.includes('Gemini API key')) {
         setPendingPgn(pgnToReview);
         setShowKeyModal(true);
       } else {
-        if (accumulatedReviews.length === 0) {
-          setError(err.message);
-          addToast?.('Review failed: ' + err.message, 'error');
-        } else {
-          addToast?.('Game review partially completed.', 'warning');
-        }
+        setError(err.message || 'Game review failed');
+        addToast?.('Review failed: ' + (err.message || 'Error'), 'error');
       }
     } finally {
-      setIsLoading(false);
+      if (reviewAbortController.current === abortController) {
+        reviewAbortController.current = null;
+        setIsLoading(false);
+      }
     }
-  }, [chesscomUser, onLoadFen, onLoadBadge, onOrientationChange, addToast]);
+  }, [chesscomUser, onLoadFen, onLoadBadge, onOrientationChange, onPlayersChange, addToast]);
 
   const handleReviewClick = () => {
     if (!pgn.trim()) {
@@ -207,20 +568,23 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
   const handleSelectRecentGame = (g) => {
     setPgn(g.pgn);
     const preferredColor = g.user_is_white ? 'white' : 'black';
-    executeReview(g.pgn, preferredColor);
+    executeReview(g.pgn, preferredColor, g);
   };
 
   const handleMoveSelect = useCallback((index) => {
     setSelectedMoveIndex(index);
+    setShowResultPopup(index === reviews?.length - 1);
     if (reviews?.[index]) {
       onLoadFen?.(reviews[index].fen);
       onLoadBadge?.({
         square: reviews[index].to_square,
         quality: reviews[index].quality,
+        bestMove: evaluationGraph?.[index]?.bestMove,
+        playedMove: evaluationGraph?.[index]?.playedMove,
       });
       speakExplanation(reviews[index].explanation);
     }
-  }, [reviews, onLoadFen, onLoadBadge, speakExplanation]);
+  }, [reviews, evaluationGraph, onLoadFen, onLoadBadge, speakExplanation]);
 
   // Keyboard navigation for moves (Left Arrow / Right Arrow)
   useEffect(() => {
@@ -240,6 +604,22 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
 
   const selectedMove = reviews && selectedMoveIndex !== null ? reviews[selectedMoveIndex] : null;
 
+  const handleAnalyzeAnotherGame = useCallback(() => {
+    graphAbortController.current?.abort();
+    graphAbortController.current = null;
+    localStorage.removeItem(REVIEW_STORAGE_KEY);
+    setReviews(null);
+    setSummary(null);
+    setOpeningName(null);
+    setGameMetadata(null);
+    setEvaluationGraph(null);
+    setSelectedMoveIndex(null);
+    setShowResultPopup(false);
+    setError(null);
+    setViewMode('overview');
+    onLoadBadge?.(null);
+  }, [onLoadBadge]);
+
   return (
     <>
       <GeminiKeyModal
@@ -248,7 +628,7 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
           setShowKeyModal(false);
           setPendingPgn(null);
         }}
-        onSuccess={(savedKey) => {
+        onSuccess={() => {
           setShowKeyModal(false);
           addToast?.('API Key saved!', 'success');
           if (pendingPgn) {
@@ -261,8 +641,23 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
       <WindowFrame
         title="AI Game Review Coach"
         icon={<FileText size={16} />}
+        variant="review"
+        className={reviews?.length ? 'flex h-[calc(100vh-120px)] min-h-[560px] flex-col' : ''}
+        contentClassName={reviews?.length ? 'flex min-h-0 flex-1 flex-col' : ''}
+        actions={reviews && (
+          <button
+            type="button"
+            onClick={handleAnalyzeAnotherGame}
+            className="rounded-md border border-[#2e2e2e] bg-[#262626] px-2 py-1 text-[10px] font-medium text-[#d4d4d8] transition-colors hover:bg-[#303030] hover:text-[#f3f4f6]"
+          >
+            Analyze Another
+          </button>
+        )}
       >
-        <div className="p-4 space-y-4">
+        <div className={reviews?.length
+          ? 'review-ui flex min-h-0 flex-1 flex-col overflow-hidden p-3'
+          : 'review-ui space-y-4 p-4'}
+        >
           <AnimatePresence mode="wait">
             {!reviews && !isLoading ? (
               <motion.div
@@ -340,9 +735,16 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
                   {/* Recent Matches List */}
                   {chesscomUser && (
                     <div className="space-y-2 pt-1 border-t border-white/5">
-                      <span className="text-[11px] font-heading text-text-muted tracking-wider uppercase block">
-                        Recent Matches ({recentGames.length}) — Click for 1-Click Review:
-                      </span>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-heading text-text-muted tracking-wider uppercase block">
+                          Recent Matches ({recentGames.length}) — Click for 1-Click Review:
+                        </span>
+                        {recentGames.length > 0 && (
+                          <span className="text-[11px] font-mono text-accent-cyan">
+                            Showing {(currentPage - 1) * GAMES_PER_PAGE + 1}–{Math.min(recentGames.length, currentPage * GAMES_PER_PAGE)} of {recentGames.length}
+                          </span>
+                        )}
+                      </div>
 
                       {isFetchingGames ? (
                         <div className="flex items-center gap-2 text-xs text-text-muted py-2">
@@ -352,67 +754,47 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
                       ) : recentGames.length === 0 ? (
                         <span className="text-xs text-text-dim block py-1">No recent matches found.</span>
                       ) : (
-                        <div className="max-h-56 overflow-y-auto space-y-2 pr-1 font-mono text-xs">
-                          {recentGames.map((g) => (
-                            <div
-                              key={g.id}
-                              onClick={() => handleSelectRecentGame(g)}
-                              className="group flex items-center justify-between p-2.5 rounded-xl bg-bg-surface/80 hover:bg-accent-cyan/10 border border-border-glass hover:border-accent-cyan/30 cursor-pointer transition-all duration-200"
-                            >
-                              <div className="flex flex-col gap-1 min-w-0 pr-2">
-                                <div className="flex items-center gap-2">
-                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-accent-cyan font-heading font-semibold uppercase tracking-wider">
-                                    {g.time_class || 'Match'}
-                                  </span>
+                        <>
+                          <div className="max-h-64 overflow-y-auto space-y-2 pr-1 font-mono text-xs">
+                            {recentGames
+                              .slice((currentPage - 1) * GAMES_PER_PAGE, currentPage * GAMES_PER_PAGE)
+                              .map((g) => (
+                                <GameListItem
+                                  key={g.id}
+                                  g={g}
+                                  cachedHashes={cachedHashes}
+                                  onSelect={handleSelectRecentGame}
+                                />
+                              ))}
+                          </div>
 
-                                  <span className={`text-[11px] font-medium truncate ${
-                                    g.user_outcome === 'win' ? 'text-emerald-400'
-                                    : g.user_outcome === 'loss' ? 'text-rose-400'
-                                    : 'text-text-muted'
-                                  }`}>
-                                    {g.reason_text}
-                                  </span>
-                                </div>
+                          {/* Pagination Controls */}
+                          {Math.ceil(recentGames.length / GAMES_PER_PAGE) > 1 && (
+                            <div className="flex items-center justify-between pt-2 border-t border-white/5 text-xs text-text-muted font-mono">
+                              <button
+                                type="button"
+                                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                                disabled={currentPage === 1}
+                                className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 hover:bg-white/10 disabled:opacity-30 transition-all cursor-pointer disabled:cursor-not-allowed"
+                              >
+                                ← Previous
+                              </button>
 
-                                <div className="flex items-center gap-3 text-xs text-text-primary truncate">
-                                  <span className={`flex items-center gap-1.5 truncate ${g.user_is_white ? 'font-bold text-white' : 'text-text-muted'}`}>
-                                    <span className="w-2.5 h-2.5 rounded-sm bg-white border border-white/40 flex-shrink-0" />
-                                    {g.white} <span className="text-[10px] text-text-dim">({g.white_rating})</span>
-                                  </span>
+                              <span className="text-[11px] font-heading text-text-primary">
+                                Page {currentPage} of {Math.ceil(recentGames.length / GAMES_PER_PAGE)}
+                              </span>
 
-                                  <span className="text-text-dim">vs</span>
-
-                                  <span className={`flex items-center gap-1.5 truncate ${!g.user_is_white ? 'font-bold text-white' : 'text-text-muted'}`}>
-                                    <span className="w-2.5 h-2.5 rounded-sm bg-[#3a3a3a] border border-white/20 flex-shrink-0" />
-                                    {g.black} <span className="text-[10px] text-text-dim">({g.black_rating})</span>
-                                  </span>
-                                </div>
-                              </div>
-
-                              <div className="flex items-center gap-2 flex-shrink-0">
-                                {g.user_outcome === 'win' && (
-                                  <span className="w-6 h-6 rounded-md flex items-center justify-center bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 font-mono font-bold text-sm shadow-sm" title="Won">
-                                    +
-                                  </span>
-                                )}
-                                {g.user_outcome === 'loss' && (
-                                  <span className="w-6 h-6 rounded-md flex items-center justify-center bg-rose-500/20 text-rose-400 border border-rose-500/40 font-mono font-bold text-sm shadow-sm" title="Lost">
-                                    -
-                                  </span>
-                                )}
-                                {g.user_outcome === 'draw' && (
-                                  <span className="w-6 h-6 rounded-md flex items-center justify-center bg-slate-500/20 text-slate-300 border border-slate-500/40 font-mono font-bold text-sm shadow-sm" title="Draw">
-                                    =
-                                  </span>
-                                )}
-
-                                <button className="px-2.5 py-1 rounded-lg bg-accent-cyan/10 border border-accent-cyan/20 text-accent-cyan group-hover:bg-accent-cyan group-hover:text-[#161512] font-heading font-semibold text-xs tracking-wider uppercase transition-all duration-200">
-                                  Review
-                                </button>
-                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setCurrentPage((p) => Math.min(Math.ceil(recentGames.length / GAMES_PER_PAGE), p + 1))}
+                                disabled={currentPage >= Math.ceil(recentGames.length / GAMES_PER_PAGE)}
+                                className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 hover:bg-white/10 disabled:opacity-30 transition-all cursor-pointer disabled:cursor-not-allowed"
+                              >
+                                Next →
+                              </button>
                             </div>
-                          ))}
-                        </div>
+                          )}
+                        </>
                       )}
                     </div>
                   )}
@@ -487,16 +869,18 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
                   <div className="flex items-center gap-2">
                     <div className="w-4 h-4 border-2 border-accent-green border-t-transparent rounded-full animate-spin" />
                     <span className="text-sm text-text-muted font-heading">
-                      {progress.total > 0
-                        ? `Analyzing moves ${progress.current} of ${progress.total} (${progress.percentage}%)...`
-                        : 'Analyzing move chunks with Stockfish + AI...'}
+                      {progress.stage === 'cache'
+                        ? 'Checking saved review cache...'
+                        : progress.stage === 'coaching'
+                          ? 'Adding AI coaching...'
+                          : `Analyzing move ${Math.max(1, progress.current)}/${progress.total} locally...`}
                     </span>
                   </div>
-                  {progress.total > 0 && (
-                    <div className="w-full bg-bg-surface h-2 rounded-full overflow-hidden border border-border-glass max-w-md">
+                  {progress.stage === 'analysis' && progress.total > 0 && (
+                    <div className="w-full max-w-sm h-1.5 rounded-full bg-white/10 overflow-hidden">
                       <div
-                        className="bg-gradient-to-r from-accent-cyan to-accent-green h-full transition-all duration-300"
-                        style={{ width: `${progress.percentage}%` }}
+                        className="h-full rounded-full bg-accent-green transition-[width] duration-200"
+                        style={{ width: `${(progress.current / progress.total) * 100}%` }}
                       />
                     </div>
                   )}
@@ -509,28 +893,10 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.3 }}
-                className="space-y-4"
+                className="flex min-h-0 flex-1 flex-col gap-3"
               >
-                {/* ── Active Background Chunking Progress Banner ── */}
-                {isLoading && progress.total > 0 && (
-                  <div className="flex flex-col gap-1.5 p-2.5 rounded-xl bg-accent-green/10 border border-accent-green/20">
-                    <div className="flex items-center justify-between text-xs font-heading font-semibold text-accent-green">
-                      <span className="flex items-center gap-1.5">
-                        <div className="w-3 h-3 border-2 border-accent-green border-t-transparent rounded-full animate-spin" />
-                        Processing game chunks...
-                      </span>
-                      <span>{progress.current} / {progress.total} moves ({progress.percentage}%)</span>
-                    </div>
-                    <div className="w-full bg-bg-surface/80 h-1.5 rounded-full overflow-hidden border border-border-glass">
-                      <div
-                        className="bg-accent-green h-full transition-all duration-300"
-                        style={{ width: `${progress.percentage}%` }}
-                      />
-                    </div>
-                  </div>
-                )}
 
-                {!localStorage.getItem('gemini_api_key') && !isLoading && (
+                {!localStorage.getItem('gemini_api_key') && !isLoading && viewMode === 'overview' && (
                   <button
                     onClick={() => setShowKeyModal(true)}
                     className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-accent-cyan/10 border border-accent-cyan/20 text-accent-cyan hover:bg-accent-cyan/15 transition-all text-xs font-heading font-medium"
@@ -543,18 +909,18 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
                   </button>
                 )}
                 {/* ── Mode Switcher & TTS Voice Button ── */}
-                <div className="flex items-center justify-between pb-2 border-b border-white/10">
-                  <div className="flex gap-1.5 p-1 rounded-xl bg-bg-surface/80 border border-border-glass">
+                <div className="flex flex-shrink-0 items-center justify-between gap-2 border-b border-white/10 pb-1.5">
+                  <div className="flex gap-1 rounded-lg border border-border-glass bg-bg-surface/80 p-0.5">
                     <button
                       onClick={() => setViewMode('overview')}
-                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-heading font-semibold transition-all ${
-                        viewMode === 'overview'
-                          ? 'bg-accent-cyan text-[#161512] shadow-sm'
-                          : 'text-text-muted hover:text-text-primary'
-                      }`}
+                      aria-label="Game Overview"
+                      className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-heading font-semibold transition-all ${viewMode === 'overview'
+                        ? 'bg-[#2e2e2e] text-[#f3f4f6]'
+                        : 'text-text-muted hover:text-text-primary'
+                        }`}
                     >
                       <BarChart2 size={13} />
-                      Game Overview
+                      Overview
                     </button>
                     <button
                       onClick={() => {
@@ -562,14 +928,14 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
                         const idx = selectedMoveIndex !== null ? selectedMoveIndex : 0;
                         handleMoveSelect(idx);
                       }}
-                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-heading font-semibold transition-all ${
-                        viewMode === 'moves'
-                          ? 'bg-accent-cyan text-[#161512] shadow-sm'
-                          : 'text-text-muted hover:text-text-primary'
-                      }`}
+                      aria-label="Move-by-Move Review"
+                      className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-heading font-semibold transition-all ${viewMode === 'moves'
+                        ? 'bg-[#2e2e2e] text-[#f3f4f6]'
+                        : 'text-text-muted hover:text-text-primary'
+                        }`}
                     >
                       <Sparkles size={13} />
-                      Move-by-Move Review
+                      Moves
                     </button>
                   </div>
 
@@ -577,28 +943,50 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
                   <button
                     onClick={() => setIsMuted(!isMuted)}
                     title={isMuted ? 'Unmute Audio Coach Voice' : 'Mute Audio Coach Voice'}
-                    className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-mono transition-all ${
-                      isMuted
-                        ? 'bg-white/5 border-white/10 text-text-dim hover:text-text-muted'
-                        : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400 shadow-sm shadow-emerald-500/10'
-                    }`}
+                    className={`flex items-center gap-1 rounded-md border px-2 py-1 text-[10px] font-mono transition-all ${isMuted
+                      ? 'bg-white/5 border-white/10 text-text-dim hover:text-text-muted'
+                      : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400 shadow-sm shadow-emerald-500/10'
+                      }`}
                   >
                     {isMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}
                     <span>{isMuted ? 'Muted' : 'Voice ON'}</span>
                   </button>
                 </div>
 
+                {openingName && viewMode === 'moves' && (
+                  <div className="flex flex-shrink-0 items-center gap-2 rounded-lg border border-[#3a3a3a] bg-[#1e1e1e] px-3 py-1.5 text-xs text-[#d4d4d8]">
+                    <span>{openingName}</span>
+                  </div>
+                )}
+
                 {/* ── VIEW 1: GAME OVERVIEW SUMMARY PANEL ── */}
                 {viewMode === 'overview' && summary && (
                   <motion.div
                     initial={{ opacity: 0, y: 5 }}
                     animate={{ opacity: 1, y: 0 }}
-                    className="space-y-3"
+                    className="flex min-h-0 flex-1 flex-col"
                   >
+                    <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
+                      {openingName && (
+                        <div className="flex items-center gap-2 rounded-lg border border-[#3a3a3a] bg-[#1e1e1e] px-3 py-1.5 text-xs text-[#d4d4d8]">
+                          <span>{openingName}</span>
+                        </div>
+                      )}
+                      <EvaluationGraph
+                        evaluations={evaluationGraph}
+                        reviews={reviews}
+                        selectedIndex={selectedMoveIndex}
+                        onSelectMove={(index) => {
+                          setViewMode('moves');
+                          handleMoveSelect(index);
+                        }}
+                        isLoading={isLoadingGraph}
+                      />
+
                     {/* Compact Side-by-Side CAPS Accuracy Cards */}
                     <div className="grid grid-cols-2 gap-2.5">
                       {/* White Player Accuracy */}
-                      <div className="p-2.5 rounded-xl bg-bg-surface/80 border border-border-glass space-y-1.5">
+                      <div className="space-y-1.5 rounded-xl border border-[#2e2e2e] bg-[#1e1e1e] p-2.5">
                         <div className="flex items-center justify-between text-xs">
                           <span className="font-heading font-semibold text-text-primary flex items-center gap-1.5 truncate">
                             <span className="w-2 h-2 rounded-sm bg-white border border-white/40 flex-shrink-0" />
@@ -608,22 +996,19 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
                         </div>
 
                         <div className="flex items-baseline gap-1">
-                          <span className="text-lg font-mono font-extrabold text-emerald-400">
+                          <span className="text-lg font-mono font-extrabold text-[#e5e7eb]">
                             {summary.white_accuracy}%
                           </span>
                           <span className="text-[10px] text-text-dim font-mono">Accuracy</span>
                         </div>
 
                         <div className="w-full h-1 rounded-full bg-white/10 overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400"
-                            style={{ width: `${summary.white_accuracy}%` }}
-                          />
+                          <div className="h-full rounded-full bg-[#e5e7eb]" style={{ width: `${summary.white_accuracy}%` }} />
                         </div>
                       </div>
 
                       {/* Black Player Accuracy */}
-                      <div className="p-2.5 rounded-xl bg-bg-surface/80 border border-border-glass space-y-1.5">
+                      <div className="space-y-1.5 rounded-xl border border-[#2e2e2e] bg-[#1e1e1e] p-2.5">
                         <div className="flex items-center justify-between text-xs">
                           <span className="font-heading font-semibold text-text-primary flex items-center gap-1.5 truncate">
                             <span className="w-2 h-2 rounded-sm bg-[#3a3a3a] border border-white/20 flex-shrink-0" />
@@ -633,28 +1018,30 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
                         </div>
 
                         <div className="flex items-baseline gap-1">
-                          <span className="text-lg font-mono font-extrabold text-cyan-400">
+                          <span className="text-lg font-mono font-extrabold text-[#a1a1aa]">
                             {summary.black_accuracy}%
                           </span>
                           <span className="text-[10px] text-text-dim font-mono">Accuracy</span>
                         </div>
 
                         <div className="w-full h-1 rounded-full bg-white/10 overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-blue-400"
-                            style={{ width: `${summary.black_accuracy}%` }}
-                          />
+                          <div className="h-full rounded-full bg-[#71717a]" style={{ width: `${summary.black_accuracy}%` }} />
                         </div>
                       </div>
                     </div>
 
                     {/* Move Categorization Breakdown Table */}
-                    <div className="p-3 rounded-xl bg-bg-surface/80 border border-border-glass space-y-2.5">
-                      <span className="text-[11px] font-heading font-semibold text-text-muted tracking-wider uppercase block">
+                    <div className="space-y-2.5 rounded-xl border border-[#2e2e2e] bg-[#1e1e1e] p-3">
+                      <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#d4d4d8]">
                         Move Quality Breakdown
                       </span>
 
-                      <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
+                      <div>
+                        <div className="grid grid-cols-[1fr_2fr_1fr] border-b border-[#2e2e2e] px-2 py-1.5 text-[10px] font-semibold uppercase tracking-wide text-[#a1a1aa]">
+                          <span className="text-left">White</span>
+                          <span className="text-center">Category</span>
+                          <span className="text-right">Black</span>
+                        </div>
                         {QUALITY_CATEGORIES.map((cat) => {
                           const wCount = summary.white_breakdown?.[cat.key] || 0;
                           const bCount = summary.black_breakdown?.[cat.key] || 0;
@@ -663,41 +1050,42 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
                           return (
                             <div
                               key={cat.key}
-                              className={`flex items-center justify-between p-2 rounded-lg ${cat.bg} border ${cat.border} text-xs font-mono transition-all`}
+                              className="grid grid-cols-[1fr_2fr_1fr] items-center border-b border-[#292929] px-2 py-2 text-xs last:border-b-0"
                             >
-                              <span className={`font-semibold ${cat.color}`}>
-                                {cat.label}
+                              <span className="font-mono font-semibold text-[#f3f4f6]">{wCount}</span>
+                              <span className="flex items-center justify-center gap-2" style={{ color: QUALITY_COLORS[cat.key] }}>
+                                <span className="h-2 w-2 rounded-full" style={{ backgroundColor: QUALITY_COLORS[cat.key] }} />
+                                <span>{cat.label}</span>
                               </span>
-
-                              <div className="flex items-center gap-4">
-                                <span className="text-white font-bold w-6 text-center">
-                                  {wCount}
-                                </span>
-                                <span className="text-text-dim text-[10px]">vs</span>
-                                <span className="text-white font-bold w-6 text-center">
-                                  {bCount}
-                                </span>
-                              </div>
+                              <span className="text-right font-mono font-semibold text-[#f3f4f6]">{bCount}</span>
                             </div>
                           );
                         })}
                       </div>
                     </div>
 
-                    {/* Action Button: Enter Move-by-Move Review */}
-                    <motion.button
-                      onClick={() => {
-                        setViewMode('moves');
-                        const idx = selectedMoveIndex !== null ? selectedMoveIndex : 0;
-                        handleMoveSelect(idx);
-                      }}
-                      className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-accent-cyan text-[#161512] text-xs font-bold font-heading tracking-wider uppercase shadow-lg shadow-accent-cyan/20 hover:shadow-accent-cyan/30 transition-all duration-300"
-                      whileHover={{ scale: 1.02 }}
-                      whileTap={{ scale: 0.98 }}
-                    >
-                      <Sparkles size={14} />
-                      Start Move-by-Move Review
-                    </motion.button>
+                    </div>
+                    <div className="flex-shrink-0 space-y-2 border-t border-[#2e2e2e] bg-[#161616] pt-3">
+                      <motion.button
+                        onClick={() => {
+                          setViewMode('moves');
+                          const idx = selectedMoveIndex !== null ? selectedMoveIndex : 0;
+                          handleMoveSelect(idx);
+                        }}
+                        className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#91c75b] bg-[#81b64c] py-2.5 text-xs font-bold uppercase tracking-wider text-[#161616] transition-colors hover:bg-[#91c75b]"
+                        whileHover={{ scale: 1.01 }}
+                        whileTap={{ scale: 0.99 }}
+                      >
+                        <Sparkles size={14} />
+                        Start Move-by-Move Review
+                      </motion.button>
+                      <button
+                        onClick={handleAnalyzeAnotherGame}
+                        className="w-full py-1 text-center text-xs text-[#a1a1aa] transition-colors hover:text-[#f3f4f6]"
+                      >
+                        Analyze Another Game
+                      </button>
+                    </div>
                   </motion.div>
                 )}
 
@@ -706,60 +1094,10 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
                   <motion.div
                     initial={{ opacity: 0, y: 5 }}
                     animate={{ opacity: 1, y: 0 }}
-                    className="space-y-4"
+                    className="flex min-h-0 flex-1 flex-col gap-2"
                   >
-                    {/* Move Navigation Controls */}
-                    <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-bg-surface/80 border border-border-glass">
-                      <div className="flex items-center gap-1">
-                        <button
-                          onClick={() => handleMoveSelect(0)}
-                          disabled={selectedMoveIndex === 0}
-                          title="First Move"
-                          className="p-1.5 rounded-lg bg-white/5 border border-white/10 text-text-muted hover:text-text-primary hover:bg-white/10 disabled:opacity-30 disabled:hover:bg-white/5 transition-all"
-                        >
-                          <SkipBack size={14} />
-                        </button>
-
-                        <button
-                          onClick={() => handleMoveSelect(Math.max(0, selectedMoveIndex - 1))}
-                          disabled={selectedMoveIndex === 0}
-                          title="Previous Move (Left Arrow)"
-                          className="p-1.5 rounded-lg bg-white/5 border border-white/10 text-text-muted hover:text-text-primary hover:bg-white/10 disabled:opacity-30 disabled:hover:bg-white/5 transition-all"
-                        >
-                          <ChevronLeft size={14} />
-                        </button>
-                      </div>
-
-                      <div className="text-center">
-                        <span className="text-xs font-mono font-semibold text-text-primary">
-                          Move {selectedMoveIndex + 1} of {reviews.length}
-                        </span>
-                        {selectedMove && (
-                          <span className="text-[11px] font-mono text-accent-cyan block">
-                            ({selectedMove.num})
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-1">
-                        <button
-                          onClick={() => handleMoveSelect(Math.min(reviews.length - 1, selectedMoveIndex + 1))}
-                          disabled={selectedMoveIndex === reviews.length - 1}
-                          title="Next Move (Right Arrow)"
-                          className="p-1.5 rounded-lg bg-white/5 border border-white/10 text-text-muted hover:text-text-primary hover:bg-white/10 disabled:opacity-30 disabled:hover:bg-white/5 transition-all"
-                        >
-                          <ChevronRight size={14} />
-                        </button>
-
-                        <button
-                          onClick={() => handleMoveSelect(reviews.length - 1)}
-                          disabled={selectedMoveIndex === reviews.length - 1}
-                          title="Last Move"
-                          className="p-1.5 rounded-lg bg-white/5 border border-white/10 text-text-muted hover:text-text-primary hover:bg-white/10 disabled:opacity-30 disabled:hover:bg-white/5 transition-all"
-                        >
-                          <SkipForward size={14} />
-                        </button>
-                      </div>
+                    <div className="max-h-[140px] flex-shrink-0 overflow-y-auto">
+                      {selectedMove && <CoachCommentary move={selectedMove} />}
                     </div>
 
                     {/* Move Timeline Grid */}
@@ -767,33 +1105,85 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
                       reviews={reviews}
                       selectedIndex={selectedMoveIndex}
                       onSelectMove={handleMoveSelect}
+                      fillAvailableHeight
                     />
 
-                    {/* Coach Commentary */}
-                    {selectedMove && (
-                      <CoachCommentary move={selectedMove} />
-                    )}
+                    <div className="flex-shrink-0 space-y-3 border-t border-[#2e2e2e] pt-2">
+                      <EvaluationGraph
+                        evaluations={evaluationGraph}
+                        reviews={reviews}
+                        selectedIndex={selectedMoveIndex}
+                        onSelectMove={handleMoveSelect}
+                        isLoading={isLoadingGraph}
+                        compact
+                      />
+                      <div className="flex items-center justify-between rounded-xl border border-border-glass bg-bg-surface/80 px-3 py-1">
+                        <div className="flex items-center gap-1">
+                          <button
+                            onClick={() => handleMoveSelect(0)}
+                            disabled={selectedMoveIndex === 0}
+                            title="First Move"
+                            className="h-10 w-12 pl-3 rounded-lg border border-white/10 bg-white/5 text-white transition-all hover:bg-white/10 hover:text-text-primary disabled:opacity-30"
+                          >
+                            <SkipBack size={18} strokeWidth={3} fill="white"/>
+                          </button>
+                          <button
+                            onClick={() => handleMoveSelect(Math.max(0, selectedMoveIndex - 1))}
+                            disabled={selectedMoveIndex === 0}
+                            title="Previous Move (Left Arrow)"
+                            className="h-10 w-12 pl-3 rounded-lg border border-white/10 bg-white/5 text-white transition-all hover:bg-white/10 hover:text-text-primary disabled:opacity-30"
+                          >
+                            <ChevronLeft size={18} strokeWidth={3} fill='white'/>
+                          </button>
+                        </div>
+                        <span className="text-center text-xs font-mono font-semibold text-text-primary">
+                          Move {selectedMoveIndex + 1} of {reviews.length}
+                          {selectedMove && (
+                            <span className="ml-1 font-normal text-text-muted">({selectedMove.num})</span>
+                          )}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            onClick={() => handleMoveSelect(Math.min(reviews.length - 1, selectedMoveIndex + 1))}
+                            disabled={selectedMoveIndex === reviews.length - 1}
+                            title="Next Move (Right Arrow)"
+                            className="h-10 w-12 pl-3 rounded-lg border border-white/10 bg-white/5 text-white transition-all hover:bg-white/10 hover:text-text-primary disabled:opacity-30"
+                          >
+                            <ChevronRight size={18} strokeWidth={3} fill='white'/>
+                          </button>
+                          <button
+                            onClick={() => handleMoveSelect(reviews.length - 1)}
+                            disabled={selectedMoveIndex === reviews.length - 1}
+                            title="Last Move"
+                            className="h-10 w-12 pl-3 rounded-lg border border-white/10 bg-white/5 text-white transition-all hover:bg-white/10 hover:text-text-primary disabled:opacity-30"
+                          >
+                            <SkipForward size={18}  strokeWidth={3} fill="white"/>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
                   </motion.div>
                 )}
-
-                {/* Back Button to Reset */}
-                <button
-                  onClick={() => {
-                    setReviews(null);
-                    setSummary(null);
-                    setSelectedMoveIndex(null);
-                    setError(null);
-                    onLoadBadge?.(null);
-                  }}
-                  className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-bg-surface border border-border-glass text-text-muted text-sm font-medium hover:text-text-primary hover:border-white/15 transition-all duration-200"
-                >
-                  Analyze Another Game
-                </button>
               </motion.div>
             )}
           </AnimatePresence>
         </div>
       </WindowFrame>
+      {showResultPopup && viewMode === 'moves' && (
+        <GameResultModal
+          metadata={gameMetadata}
+          onClose={() => setShowResultPopup(false)}
+          onReviewAgain={() => {
+            setViewMode('moves');
+            handleMoveSelect(0);
+            setShowResultPopup(false);
+          }}
+          onBackToOverview={() => {
+            setShowResultPopup(false);
+            setViewMode('overview');
+          }}
+        />
+      )}
     </>
   );
 }

@@ -1,77 +1,87 @@
 import { useState, useMemo, useCallback } from 'react';
 import { Chessboard } from 'react-chessboard';
+import { MOVE_QUALITY, normalizeMoveQuality } from '../../utils/constants';
 
 function MoveBadgeIcon({ quality }) {
-  switch (quality) {
-    case 'Brilliant':
+  switch (normalizeMoveQuality(quality)) {
+    case MOVE_QUALITY.BRILLIANT:
       return (
-        <span className="w-5 h-5 rounded-full bg-cyan-500 text-white font-black text-[10px] flex items-center justify-center shadow-lg border border-white/40 animate-bounce">
+        <span className="w-5 h-5 rounded-full bg-[#1baca6] text-white font-black text-[10px] flex items-center justify-center shadow-lg border border-white/40 animate-bounce">
           !!
         </span>
       );
-    case 'Great Move':
+    case MOVE_QUALITY.GREAT:
       return (
-        <span className="w-5 h-5 rounded-full bg-blue-500 text-white font-black text-[11px] flex items-center justify-center shadow-lg border border-white/40">
+        <span className="w-5 h-5 rounded-full bg-[#5c8bb0] text-white font-black text-[11px] flex items-center justify-center shadow-lg border border-white/40">
           !
         </span>
       );
-    case 'Best Move':
+    case MOVE_QUALITY.BEST:
       return (
-        <span className="w-5 h-5 rounded-full bg-emerald-500 text-white font-bold text-[10px] flex items-center justify-center shadow-lg border border-white/40">
+        <span className="w-5 h-5 rounded-full bg-[#4ade80] text-white font-bold text-[10px] flex items-center justify-center shadow-lg border border-white/40">
           ★
         </span>
       );
-    case 'Excellent':
+    case MOVE_QUALITY.EXCELLENT:
       return (
-        <span className="w-5 h-5 rounded-full bg-emerald-600 text-white font-bold text-[11px] flex items-center justify-center shadow-lg border border-white/40">
+        <span className="w-5 h-5 rounded-full bg-[#86efac] text-white font-bold text-[11px] flex items-center justify-center shadow-lg border border-white/40">
           ✓
         </span>
       );
-    case 'Good Move':
+    case MOVE_QUALITY.GOOD:
       return (
-        <span className="w-5 h-5 rounded-full bg-lime-500 text-slate-950 font-bold text-[11px] flex items-center justify-center shadow-lg border border-black/30">
+        <span className="w-5 h-5 rounded-full bg-[#65a30d] text-slate-950 font-bold text-[11px] flex items-center justify-center shadow-lg border border-black/30">
           ✓
         </span>
       );
-    case 'Forced':
+    case MOVE_QUALITY.BOOK:
       return (
-        <span className="w-5 h-5 rounded-full bg-slate-500 text-white font-bold text-[11px] flex items-center justify-center shadow-lg border border-white/40">
-          ➔
+        <span className="w-5 h-5 rounded-full bg-[#a88865] text-white text-[10px] flex items-center justify-center shadow-lg border border-white/40">
+          ·
         </span>
       );
-    case 'Book':
+    case MOVE_QUALITY.INACCURACY:
       return (
-        <span className="w-5 h-5 rounded-full bg-amber-800 text-white text-[10px] flex items-center justify-center shadow-lg border border-white/40">
-          📖
-        </span>
-      );
-    case 'Inaccuracy':
-      return (
-        <span className="w-5 h-5 rounded-full bg-yellow-500 text-slate-950 font-black text-[10px] flex items-center justify-center shadow-lg border border-black/30">
+        <span className="w-5 h-5 rounded-full bg-[#f7c631] text-slate-950 font-black text-[10px] flex items-center justify-center shadow-lg border border-black/30">
           ?!
         </span>
       );
-    case 'Mistake':
+    case MOVE_QUALITY.MISTAKE:
       return (
-        <span className="w-5 h-5 rounded-full bg-orange-500 text-white font-black text-[11px] flex items-center justify-center shadow-lg border border-white/40">
+        <span className="w-5 h-5 rounded-full bg-[#e68a2e] text-white font-black text-[11px] flex items-center justify-center shadow-lg border border-white/40">
           ?
         </span>
       );
-    case 'Miss':
+    case MOVE_QUALITY.MISS:
       return (
-        <span className="w-5 h-5 rounded-full bg-rose-500 text-white font-bold text-[10px] flex items-center justify-center shadow-lg border border-white/40">
+        <span className="w-5 h-5 rounded-full bg-[#ff7769] text-white font-bold text-[10px] flex items-center justify-center shadow-lg border border-white/40">
           ✖
         </span>
       );
-    case 'Blunder':
+    case MOVE_QUALITY.BLUNDER:
       return (
-        <span className="w-5 h-5 rounded-full bg-red-600 text-white font-black text-[10px] flex items-center justify-center shadow-lg border border-white/40">
+        <span className="w-5 h-5 rounded-full bg-[#ca3431] text-white font-black text-[10px] flex items-center justify-center shadow-lg border border-white/40">
           ??
         </span>
       );
     default:
       return null;
   }
+}
+
+function getSquareCoordinates(square, boardOrientation) {
+  if (!square || square.length < 2) return null;
+
+  const fileIdx = square[0].toLowerCase().charCodeAt(0) - 97;
+  const rankIdx = parseInt(square[1], 10) - 1;
+  if (
+    fileIdx < 0 || fileIdx > 7
+    || !Number.isInteger(rankIdx) || rankIdx < 0 || rankIdx > 7
+  ) return null;
+
+  return boardOrientation === 'black'
+    ? { col: 7 - fileIdx, row: rankIdx }
+    : { col: fileIdx, row: 7 - rankIdx };
 }
 
 export default function ChessBoardView({
@@ -83,6 +93,7 @@ export default function ChessBoardView({
   lastMove,
   moveBadge,
   allowMoves = true,
+  showAnimations = true,
   turn,
 }) {
   const [selectedSquare, setSelectedSquare] = useState(null);
@@ -90,25 +101,39 @@ export default function ChessBoardView({
 
   // Calculate badge coordinates on top-right of target square
   const badgeCoords = useMemo(() => {
-    if (!moveBadge || !moveBadge.square || moveBadge.square.length < 2) return null;
-    const file = moveBadge.square[0].toLowerCase();
-    const rank = parseInt(moveBadge.square[1], 10);
-    const files = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
-    const fileIdx = files.indexOf(file);
-    if (fileIdx === -1 || isNaN(rank)) return null;
+    if (!moveBadge) return null;
+    const coordinates = getSquareCoordinates(moveBadge.square, boardOrientation);
+    if (!coordinates) return null;
+    return {
+      left: (coordinates.col + 1) * 12.5,
+      top: coordinates.row * 12.5,
+    };
+  }, [moveBadge, boardOrientation]);
 
-    let left = 0;
-    let top = 0;
+  const bestMoveArrow = useMemo(() => {
+    if (!moveBadge || normalizeMoveQuality(moveBadge.quality) === MOVE_QUALITY.BOOK) return null;
+    const bestMove = moveBadge.bestMove?.toLowerCase();
+    const playedMove = moveBadge.playedMove?.toLowerCase();
+    if (!bestMove || bestMove === playedMove) return null;
+    const match = bestMove.match(/^([a-h][1-8])([a-h][1-8])(?:[qrbn])?$/);
+    if (!match) return null;
 
-    if (boardOrientation === 'black') {
-      left = ((7 - fileIdx) / 8) * 100;
-      top = ((rank - 1) / 8) * 100;
-    } else {
-      left = (fileIdx / 8) * 100;
-      top = ((8 - rank) / 8) * 100;
-    }
+    const getCenter = (square) => {
+      const coordinates = getSquareCoordinates(square, boardOrientation);
+      if (!coordinates) return null;
+      return {
+        x: coordinates.col * 100 + 50,
+        y: coordinates.row * 100 + 50,
+      };
+    };
+    const from = getCenter(match[1]);
+    const to = getCenter(match[2]);
+    if (!from || !to) return null;
 
-    return { left, top };
+    return {
+      from,
+      to,
+    };
   }, [moveBadge, boardOrientation]);
 
   // Handle square click (for click-to-move)
@@ -161,8 +186,8 @@ export default function ChessBoardView({
       const isCapture = move.captured;
       styles[move.to] = {
         background: isCapture
-          ? 'radial-gradient(circle, transparent 52%, rgba(0, 0, 0, 0.22) 52%, rgba(0, 0, 0, 0.22) 65%, transparent 65%)'
-          : 'radial-gradient(circle, rgba(0, 0, 0, 0.22) 18%, transparent 19%)',
+          ? 'rgba(0, 0, 0, 0.28)'
+          : 'rgba(0, 0, 0, 0.14)',
       };
     });
 
@@ -218,6 +243,7 @@ export default function ChessBoardView({
           darkSquareStyle: { backgroundColor: '#779952' },
           lightSquareStyle: { backgroundColor: '#edeed1' },
           allowDragging: allowMoves,
+          showAnimations,
           animationDurationInMs: 200,
           onPieceDrop: ({ sourceSquare, targetSquare }) =>
             handlePieceDrop({ sourceSquare, targetSquare }),
@@ -226,6 +252,39 @@ export default function ChessBoardView({
         }}
       />
 
+      {bestMoveArrow && (
+        <svg
+          aria-hidden="true"
+          data-testid="best-move-arrow"
+          className="pointer-events-none absolute inset-0 z-20 h-full w-full"
+          viewBox="0 0 800 800"
+          preserveAspectRatio="none"
+        >
+          <defs>
+            <marker
+              id="best-move-arrow-head"
+              markerWidth="24"
+              markerHeight="24"
+              refX="21"
+              refY="12"
+              orient="auto"
+              markerUnits="userSpaceOnUse"
+              viewBox="0 0 24 24"
+            >
+              <path d="M 0 0 L 24 12 L 0 24 z" fill="rgba(245, 158, 11, 0.9)" />
+            </marker>
+          </defs>
+          <path
+            d={`M ${bestMoveArrow.from.x} ${bestMoveArrow.from.y} L ${bestMoveArrow.to.x} ${bestMoveArrow.to.y}`}
+            fill="none"
+            stroke="rgba(245, 158, 11, 0.9)"
+            strokeWidth="12"
+            strokeLinecap="round"
+            markerEnd="url(#best-move-arrow-head)"
+          />
+        </svg>
+      )}
+
       {/* On-Board Move Quality Badge Overlay (Top-Right of target square) */}
       {moveBadge && badgeCoords && (
         <div
@@ -233,6 +292,7 @@ export default function ChessBoardView({
             position: 'absolute',
             left: `${badgeCoords.left}%`,
             top: `${badgeCoords.top}%`,
+            transform: 'translateX(-100%)',
             width: '12.5%',
             height: '12.5%',
             pointerEvents: 'none',

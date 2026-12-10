@@ -5,7 +5,9 @@ import tarfile
 import concurrent.futures
 import io
 import json
-import math
+import hashlib
+import sqlite3
+import time
 import urllib.request
 import urllib.error
 import chess
@@ -21,6 +23,74 @@ load_dotenv()
 
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})
+
+# =====================================================================
+# SQLITE REVIEW CACHE — Persistent local storage for reviewed games
+# =====================================================================
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'chess_reviews.db')
+REVIEW_CACHE_VERSION = 10
+MOVE_QUALITY = {
+    'BOOK': 'Book',
+    'BRILLIANT': 'Brilliant',
+    'GREAT': 'Great',
+    'BEST': 'Best',
+    'EXCELLENT': 'Excellent',
+    'GOOD': 'Good',
+    'INACCURACY': 'Inaccuracy',
+    'MISS': 'Miss',
+    'MISTAKE': 'Mistake',
+    'BLUNDER': 'Blunder',
+}
+MOVE_QUALITIES = tuple(MOVE_QUALITY.values())
+MOVE_QUALITY_ALIASES = {quality.casefold(): quality for quality in MOVE_QUALITIES}
+MOVE_QUALITY_ALIASES.update({
+    'book/standard': 'Book',
+    'best move': 'Best',
+    'great move': 'Great',
+    'good move': 'Good',
+})
+
+def init_db():
+    """Create the reviews cache table if it doesn't exist."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        '''CREATE TABLE IF NOT EXISTS reviews (
+            pgn_hash TEXT PRIMARY KEY,
+            pgn_text TEXT,
+            player_color TEXT,
+            review_data TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )'''
+    )
+    conn.commit()
+    conn.close()
+
+init_db()
+
+def get_cached_review(pgn_hash):
+    """Retrieve a cached review by PGN hash. Returns parsed JSON or None."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        row = conn.execute('SELECT review_data FROM reviews WHERE pgn_hash = ?', (pgn_hash,)).fetchone()
+        conn.close()
+        if row:
+            return json.loads(row[0])
+    except Exception as e:
+        print(f"Cache read error: {e}")
+    return None
+
+def save_review_to_cache(pgn_hash, pgn_text, player_color, response_data):
+    """Save a review result into the SQLite cache."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute(
+            'INSERT OR REPLACE INTO reviews (pgn_hash, pgn_text, player_color, review_data) VALUES (?, ?, ?, ?)',
+            (pgn_hash, pgn_text, player_color, json.dumps(response_data))
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"Cache write error: {e}")
 
 def ensure_stockfish_linux(base_dir):
     """Auto-downloads Stockfish binary on Linux/Render if missing."""
@@ -103,11 +173,11 @@ def get_stockfish_path():
 
 STOCKFISH_PATH = get_stockfish_path()
 
-def create_stockfish(depth=16):
-    """Creates a thread-safe Stockfish engine instance configured for Render's 512MB RAM environment."""
+def create_stockfish(depth=18):
+    """Creates a Stockfish engine instance optimized for high-performance local desktop execution."""
     params = {
-        "Hash": 16,                 # Cap memory usage at 16MB RAM (prevents SIGKILL)
-        "Threads": 1,              # Restrict to 1 thread on Render's single virtual CPU core
+        "Hash": 64,                 # 64MB RAM for fast local desktop transposition caching
+        "Threads": 2,              # 2 threads for multi-core desktop execution
         "Minimum Thinking Time": 10
     }
     try:
@@ -120,41 +190,6 @@ def create_stockfish(depth=16):
             pass
     sf.set_depth(depth)
     return sf
-
-# Common opening theory catalog
-COMMON_OPENING_MOVES = {
-    "e4", "d4", "c4", "Nf3", "g3", "e5", "c5", "e6", "c6", "g6", 
-    "Nf6", "Nc6", "d5", "d6", "b6", "a6", "Bc4", "Bb5", "Nc3", "f4"
-}
-
-
-def get_white_cp(eval_obj):
-    """
-    Stockfish's get_evaluation() ALWAYS returns score relative to WHITE:
-    - Positive CP / Mate = Advantage for White.
-    - Negative CP / Mate = Advantage for Black.
-    """
-    if not eval_obj:
-        return 0
-
-    eval_type = eval_obj.get('type', 'cp')
-    val = eval_obj.get('value', 0)
-
-    if eval_type == 'mate':
-        return 10000 if val > 0 else -10000
-    else:
-        return val
-
-
-def cp_to_expected_points(cp_score):
-    """
-    Chess.com Expected Points Model (0.00 to 1.00)
-    Converts Centipawns to expected win probability where 1.00 is won, 0.50 is even, 0.00 is lost.
-    Formula: W(cp) = 1 / (1 + 10^(-cp / 400))
-    """
-    cp_score = max(min(cp_score, 10000), -10000)
-    return 1.0 / (1.0 + math.pow(10, -cp_score / 400.0))
-
 
 def get_white_perspective_eval(board, eval_obj):
     """
@@ -245,6 +280,40 @@ def is_piece_sacrificed(board_before, move):
                 return True
 
     return False
+
+
+# =====================================================================
+# CONFIG & PERSISTENT GEMINI API KEY MANAGEMENT FOR DESKTOP
+# =====================================================================
+@app.route('/get_config', methods=['GET'])
+def get_config():
+    """Returns local desktop configuration including saved Gemini API Key."""
+    api_key = os.environ.get('GEMINI_API_KEY', '')
+    return jsonify({'gemini_api_key': api_key})
+
+@app.route('/save_config', methods=['POST'])
+def save_config():
+    """Persists Gemini API Key to local .env file on user's desktop."""
+    data = request.json or {}
+    api_key = data.get('gemini_api_key', '').strip()
+
+    if api_key:
+        os.environ['GEMINI_API_KEY'] = api_key
+        try:
+            env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
+            lines = []
+            if os.path.exists(env_path):
+                with open(env_path, 'r', encoding='utf-8') as f:
+                    lines = [l for l in f.readlines() if not l.startswith('GEMINI_API_KEY=')]
+            lines.append(f'GEMINI_API_KEY={api_key}\n')
+            with open(env_path, 'w', encoding='utf-8') as f:
+                f.writelines(lines)
+        except Exception as e:
+            print(f"Warning: Failed to save .env file: {e}")
+        return jsonify({'success': True, 'message': 'API key saved locally.'})
+    else:
+        os.environ.pop('GEMINI_API_KEY', None)
+        return jsonify({'success': True, 'message': 'API key cleared.'})
 
 
 # =====================================================================
@@ -401,7 +470,7 @@ def fetch_user_games():
             return jsonify({'games': []})
 
         raw_games = []
-        # Loop backwards from the latest monthly archive until we collect at least 10 games
+        # Collect up to 50 recent games across recent monthly archives for pagination
         for archive_url in reversed(archives):
             try:
                 req_month = urllib.request.Request(
@@ -416,11 +485,11 @@ def fetch_user_games():
             except Exception:
                 continue
 
-            if len(raw_games) >= 10:
+            if len(raw_games) >= 50:
                 break
 
-        # Slice the latest 10 games
-        recent_games = raw_games[:10]
+        # Slice the latest 50 games for local pagination
+        recent_games = raw_games[:50]
 
         parsed_games = []
         target_user = username.lower()
@@ -521,428 +590,387 @@ def fetch_user_games():
         return jsonify({'error': f'Failed to fetch games: {str(e)}'}), 500
 
 
-def get_top_eval(sf_instance, fen, depth=16):
-    """
-    Evaluates top 2 engine lines in a single Stockfish pass.
-    Returns: (best_move_uci, mover_score_best, mover_score_second_best)
-    Scores are relative to side to move (positive = advantage).
-    """
-    sf_instance.set_fen_position(fen)
-    if depth:
-        sf_instance.set_depth(depth)
-    top = sf_instance.get_top_moves(2)
-    if not top:
-        return None, 0, None
-    best_move = top[0]['Move']
-
-    if top[0].get('Mate') is not None:
-        cp1 = 10000 if top[0]['Mate'] > 0 else -10000
-    else:
-        cp1 = top[0].get('Centipawn', 0)
-        if cp1 is None:
-            cp1 = 0
-
-    cp2 = None
-    if len(top) > 1:
-        if top[1].get('Mate') is not None:
-            cp2 = 10000 if top[1]['Mate'] > 0 else -10000
-        else:
-            cp2 = top[1].get('Centipawn')
-
-    return best_move, cp1, cp2
-
-
-# =====================================================================
-# FEATURE 6: GAME REVIEW (CHESS.COM CLASSIFICATION V2 + PER-REQUEST GEMINI KEY)
-# =====================================================================
 @app.route('/review_game', methods=['POST'])
 def review_game():
-    # Extract Gemini API key from incoming request header or environment variable
-    user_api_key = request.headers.get('X-Gemini-API-Key') or os.environ.get('GEMINI_API_KEY')
-    user_ai_client = None
-    if user_api_key and user_api_key.strip():
-        try:
-            user_ai_client = genai.Client(api_key=user_api_key.strip())
-        except Exception as e:
-            print(f"Notice: Gemini client init warning: {e}")
-
-    data = request.json or {}
-    pgn_text = data.get('pgn', '').strip()
-    req_color = data.get('player_color', '').lower()
-    req_user = data.get('username', '').lower()
-
-    if not pgn_text:
+    """Return a cached review, or report a cache miss for client-side analysis."""
+    data = request.get_json(silent=True) or {}
+    pgn_text = data.get('pgn', '')
+    if not isinstance(pgn_text, str) or not pgn_text.strip():
         return jsonify({'error': 'PGN string cannot be empty.'}), 400
 
+    pgn_text = pgn_text.strip()
     if not pgn_text.startswith('['):
         pgn_text = f'[Event "Review"]\n[Result "*"]\n\n{pgn_text}'
+
+    pgn_hash = hashlib.sha256(pgn_text.encode('utf-8')).hexdigest()
+    cached = get_cached_review(pgn_hash)
+    if cached and cached.get('cache_version') == REVIEW_CACHE_VERSION:
+        cached['cached'] = True
+        return jsonify(cached)
+    return jsonify({'cached': False})
+
+
+def parse_coaching_comments(raw_text):
+    """Parse a JSON object from model output, allowing a surrounding code fence."""
+    if not isinstance(raw_text, str):
+        return {}
+
+    text = raw_text.strip()
+    if text.startswith('```'):
+        text = text.split('\n', 1)[-1].rsplit('```', 1)[0].strip()
+
+    try:
+        start = text.index('{')
+        parsed, _ = json.JSONDecoder().raw_decode(text[start:])
+    except (ValueError, json.JSONDecodeError):
+        return {}
+
+    if not isinstance(parsed, dict):
+        return {}
+    return {
+        str(key): value.strip()
+        for key, value in parsed.items()
+        if isinstance(value, str) and value.strip()
+    }
+
+
+def fallback_coaching_comment(item, target_color):
+    """Build readable coaching without exposing internal tactical notes."""
+    label = item['moveLabel']
+    quality = item['quality']
+    actor = 'You' if item['mover'] == target_color else 'Your opponent'
+    best_move = item.get('bestMoveSan')
+
+    if quality == MOVE_QUALITY['BOOK']:
+        opening_name = item.get('openingName')
+        if opening_name:
+            return f'{label} follows the {opening_name}, supporting its typical development plan.'
+        return f'{label} follows opening principles and supports central control.'
+    if quality == MOVE_QUALITY['BRILLIANT']:
+        return f'{actor} found a brilliant sacrifice with {label}, creating strong attacking chances.'
+    if quality == MOVE_QUALITY['GREAT']:
+        return f"{actor} found a great move with {label}, changing the game's direction."
+    if quality == MOVE_QUALITY['BEST']:
+        return f'{actor} played {label}, keeping the position well coordinated.'
+    if quality == MOVE_QUALITY['EXCELLENT']:
+        return f'{actor} played {label}, an excellent continuation that preserves the position.'
+    if quality == MOVE_QUALITY['GOOD']:
+        return f'{actor} played {label}, a solid move that maintains good piece activity.'
+    if quality == MOVE_QUALITY['MISS']:
+        suggestion = f' {best_move} was the stronger choice.' if best_move else ' Look for a way to keep the advantage.'
+        return f'{actor} missed an opportunity with {label}.{suggestion}'
+    if quality == MOVE_QUALITY['INACCURACY']:
+        suggestion = f' {best_move} was more precise.' if best_move else ' A more active continuation was available.'
+        return f'{actor} played {label} inaccurately.{suggestion}'
+    if quality == MOVE_QUALITY['MISTAKE']:
+        suggestion = f' {best_move} would have kept the position solid.' if best_move else ' Choose a safer continuation next time.'
+        return f'{actor} made a mistake with {label}.{suggestion}'
+    suggestion = f' {best_move} was needed to avoid serious trouble.' if best_move else ' Take extra care to protect your position.'
+    return f'{actor} blundered with {label}.{suggestion}'
+
+
+@app.route('/generate_coaching', methods=['POST'])
+def generate_coaching():
+    """Add coaching to client-evaluated moves and persist the completed review."""
+    data = request.get_json(silent=True) or {}
+    pgn_text = data.get('pgn', '')
+    if not isinstance(pgn_text, str) or not pgn_text.strip():
+        return jsonify({'error': 'PGN string cannot be empty.'}), 400
+
+    pgn_text = pgn_text.strip()
+    if not pgn_text.startswith('['):
+        pgn_text = f'[Event "Review"]\n[Result "*"]\n\n{pgn_text}'
+
+    pgn_hash = hashlib.sha256(pgn_text.encode('utf-8')).hexdigest()
+    cached = get_cached_review(pgn_hash)
+    if cached and cached.get('cache_version') == REVIEW_CACHE_VERSION:
+        cached['cached'] = True
+        return jsonify(cached)
 
     game = chess.pgn.read_game(io.StringIO(pgn_text))
     if game is None:
         return jsonify({'error': 'Invalid PGN format.'}), 400
 
-    # Determine user's player color
-    white_player = game.headers.get('White', '').lower()
-    black_player = game.headers.get('Black', '').lower()
+    moves = data.get('moves')
+    if not isinstance(moves, list):
+        return jsonify({'error': 'Evaluated moves must be a list.'}), 400
 
+    pgn_moves = list(game.mainline_moves())
+    if len(moves) != len(pgn_moves):
+        return jsonify({'error': 'Evaluated move count does not match the PGN.'}), 400
+
+    req_color = str(data.get('player_color') or '').lower()
+    req_user = str(data.get('username') or '').lower()
+    white_player = game.headers.get('White', 'White')
+    black_player = game.headers.get('Black', 'Black')
     target_color = req_color
-    if target_color not in ['white', 'black']:
-        if req_user:
-            if black_player and req_user in black_player:
-                target_color = 'black'
-            elif white_player and req_user in white_player:
-                target_color = 'white'
-
-    if target_color not in ['white', 'black']:
-        target_color = 'white'  # Default fallback
-
-    moves_list = list(game.mainline_moves())
-    total_moves = len(moves_list)
-
-    offset_val = data.get('offset')
-    limit_val = data.get('limit')
-
-    if limit_val is not None:
-        try:
-            start_idx = max(0, int(offset_val)) if offset_val is not None else 0
-            chunk_limit = max(1, int(limit_val))
-            end_idx = min(total_moves, start_idx + chunk_limit)
-        except (ValueError, TypeError):
-            start_idx = 0
-            end_idx = total_moves
+    if target_color not in ('white', 'black') and req_user:
+        if req_user in black_player.lower():
+            target_color = 'black'
+        elif req_user in white_player.lower():
+            target_color = 'white'
+    if target_color not in ('white', 'black'):
+        target_color = 'white'
+    opening_name = data.get('openingName')
+    if not isinstance(opening_name, str) or not opening_name.strip():
+        opening_name = None
     else:
-        start_idx = 0
-        end_idx = total_moves
+        opening_name = opening_name.strip()
 
     board = game.board()
-    # Fast forward board state to start_idx
-    for m in moves_list[:start_idx]:
-        board.push(m)
-
-    chunk_moves = moves_list[start_idx:end_idx]
-
     reviews = []
-    batch_llm_queue = []
+    coaching_items = []
+    white_breakdown = {}
+    black_breakdown = {}
+    white_best_count = 0
+    black_best_count = 0
+    white_total_count = 0
+    black_total_count = 0
 
-    white_losses = []
-    black_losses = []
-    white_counts = {}
-    black_counts = {}
+    for index, (chess_move, item) in enumerate(zip(pgn_moves, moves)):
+        if not isinstance(item, dict):
+            return jsonify({'error': f'Evaluated move {index + 1} must be an object.'}), 400
 
-    sf = create_stockfish(depth=16)
+        expected_san = board.san(chess_move)
+        if item.get('san') != expected_san:
+            return jsonify({'error': f'Evaluated move {index + 1} does not match the PGN.'}), 400
 
-    try:
-        # Initial position pre-eval for chunk
-        best_uci_curr, cp1_curr, cp2_curr = get_top_eval(sf, board.fen(), depth=12)
+        quality_input = item.get('quality')
+        quality = (
+            MOVE_QUALITY_ALIASES.get(quality_input.strip().casefold())
+            if isinstance(quality_input, str)
+            else None
+        )
+        if quality is None:
+            return jsonify({'error': f'Evaluated move {index + 1} has an invalid quality.'}), 400
 
-        for index, move in enumerate(chunk_moves, start=start_idx):
-            fen_before = board.fen()
-            legal_moves_count = board.legal_moves.count()
-            is_forced = (legal_moves_count == 1)
-
-            moved_by_white = (board.turn == chess.WHITE)
-            mover_color_str = "white" if moved_by_white else "black"
-            is_user_move = (mover_color_str == target_color)
-
-            mover_score_before = cp1_curr if cp1_curr is not None else 0
-            exp_pts_before = cp_to_expected_points(mover_score_before)
-
-            second_best_exp_pts = cp_to_expected_points(cp2_curr) if cp2_curr is not None else None
-
-            sandbox = chess.Board(fen_before)
-            best_move_san = sandbox.san(chess.Move.from_uci(best_uci_curr)) if best_uci_curr else "N/A"
-            move_san = board.san(move)
-            to_sq_name = chess.square_name(move.to_square)
-
-            # Extract exact piece moved and piece captured for 100% LLM positional accuracy
-            piece_moved_obj = sandbox.piece_at(move.from_square)
-            piece_captured_obj = sandbox.piece_at(move.to_square)
-
-            piece_names = {
-                chess.PAWN: "Pawn",
-                chess.KNIGHT: "Knight",
-                chess.BISHOP: "Bishop",
-                chess.ROOK: "Rook",
-                chess.QUEEN: "QUEEN",
-                chess.KING: "King"
-            }
-            moved_piece_name = piece_names.get(piece_moved_obj.piece_type, "Piece") if piece_moved_obj else "Piece"
-
-            if not piece_captured_obj and piece_moved_obj and piece_moved_obj.piece_type == chess.PAWN and move.to_square != move.from_square and sandbox.is_en_passant(move):
-                captured_piece_name = "Pawn (En Passant)"
-            elif piece_captured_obj:
-                captured_piece_name = piece_names.get(piece_captured_obj.piece_type, "Piece")
-            else:
-                captured_piece_name = "None"
-
-            # Check for piece sacrifice
-            is_sacrifice = is_piece_sacrificed(sandbox, move)
-
-            # Execute move on board
-            board.push(move)
-            fen_after = board.fen()
-
-            # Check / Checkmate status
-            is_check = board.is_check()
-            is_checkmate = board.is_checkmate()
-            check_str = "Checkmate!" if is_checkmate else ("Check!" if is_check else "")
-
-            # Compute next position eval & mover_score_after
-            if is_checkmate:
-                mover_score_after = 10000
-                best_uci_curr, cp1_curr, cp2_curr = None, -10000, None
-            else:
-                eval_depth = 12 if index < 16 else 16
-                best_uci_curr, cp1_curr, cp2_curr = get_top_eval(sf, fen_after, depth=eval_depth)
-                # cp1_curr is opponent's advantage in fen_after. Mover's remaining score is -cp1_curr!
-                mover_score_after = -cp1_curr if cp1_curr is not None else 0
-
-            exp_pts_after = cp_to_expected_points(mover_score_after)
-
-            # Expected points loss (0.00 to 1.00) & Centipawn Loss (0 to 10000)
-            exp_pts_loss = max(0.0, exp_pts_before - exp_pts_after)
-            cpl_loss = max(0, mover_score_before - mover_score_after)
-
-            if moved_by_white:
-                white_losses.append(exp_pts_loss)
-            else:
-                black_losses.append(exp_pts_loss)
-
-            full_move_num = (index // 2) + 1
-            move_label = f"{full_move_num}. {move_san}" if moved_by_white else move_san
-
-            # Detect if opponent made a blunder on their previous move (for Miss detection)
-            prev_opponent_blundered = False
-            if len(reviews) > 0:
-                prev_opponent_blundered = (reviews[-1]['quality'] == "Blunder")
-
-            # Detect if position after allows forced mate or immediate mate in 1 for opponent
-            allows_immediate_mate = (mover_score_after <= -9500) # Opponent has Mate in 1
-            allows_forced_mate = (mover_score_after <= -9000 and mover_score_before > -9000) # Allowed forced mate
-
-            # ----------------------------------------------------
-            # 🎯 OFFICIAL CHESS.COM CLASSIFICATION V2 LOGIC
-            # ----------------------------------------------------
-            move_quality = "Good Move"
-            explanation = "Solid move maintaining a stable position."
-
-            is_top_move = (move_san == best_move_san)
-
-            # A) FORCED MOVES (Only 1 legal option)
-            if is_forced:
-                move_quality = "Forced"
-                explanation = "Forced move! The only legal option available."
-
-            # B) BOOK MOVES (Opening theory catalog in early moves)
-            elif full_move_num <= 10 and move_san in COMMON_OPENING_MOVES:
-                move_quality = "Book"
-                explanation = "Standard opening theory."
-
-            # C) DELIVERING CHECKMATE
-            elif board.is_checkmate():
-                move_quality = "Best Move"
-                explanation = "Checkmate! Delivered a game-ending checkmate."
-
-            # D) BLUNDERS (Expected Points Loss >= 0.20 OR Centipawn Loss >= 200 OR allowing checkmate)
-            elif allows_immediate_mate or allows_forced_mate or exp_pts_loss >= 0.20 or cpl_loss >= 200:
-                move_quality = "Blunder"
-                if allows_immediate_mate:
-                    explanation = "Blunder! Leaves an immediate checkmate in 1 move."
-                elif allows_forced_mate:
-                    explanation = "Blunder! Allows a forced checkmate sequence."
-                elif is_user_move:
-                    explanation = "Blunder! Surrenders significant winning chances."
-                else:
-                    explanation = "Blunder! Your opponent surrenders significant winning chances."
-
-            # E) MISTAKES (Expected Points Loss >= 0.10 OR Centipawn Loss >= 100)
-            elif exp_pts_loss >= 0.10 or cpl_loss >= 100:
-                move_quality = "Mistake"
-                explanation = "Mistake! Gives up active control of the position."
-
-            # F) INACCURACIES (Expected Points Loss >= 0.05 OR Centipawn Loss >= 50)
-            elif exp_pts_loss >= 0.05 or cpl_loss >= 50:
-                move_quality = "Inaccuracy"
-                explanation = "Inaccurate move. Slightly compromises piece activity."
-
-            # G) MISS (Failed to capitalize on opponent blunder)
-            elif prev_opponent_blundered and exp_pts_before >= 0.55 and (exp_pts_loss >= 0.05 or cpl_loss >= 50):
-                move_quality = "Miss"
-                explanation = "Missed opportunity! Failed to capitalize on opponent's mistake."
-
-            # H) TOP ENGINE MOVES: Brilliant / Great / Best (MUST be actual top move)
-            elif is_top_move:
-                # 1. Brilliant (!!): Sound piece sacrifice that leads to significantly better position
-                if is_sacrifice and exp_pts_after >= exp_pts_before + 0.15 and exp_pts_before < 0.90:
-                    move_quality = "Brilliant"
-                    explanation = "Brilliant piece sacrifice! Unlocks a winning tactical attack."
-
-                # 2. Great Move (!): The played move is UNIQUELY far superior to the 2nd-best option.
-                elif (
-                    second_best_exp_pts is not None
-                    and (exp_pts_after - second_best_exp_pts) >= 0.15
-                    and legal_moves_count >= 3  # Not a trivially forced position
-                ):
-                    move_quality = "Great Move"
-                    explanation = "Great move! The only strong reply in a critical position."
-
-                # 3. Best Move (★): Top engine move with no special conditions
-                else:
-                    move_quality = "Best Move"
-                    explanation = "Spot-on move! Takes strong control of the position."
-
-            # I) EXCELLENT MOVES (Near-optimal continuation, expected points loss <= 0.02 or CPL <= 20)
-            elif exp_pts_loss <= 0.02 or cpl_loss <= 20:
-                move_quality = "Excellent"
-                explanation = "Excellent continuation maintaining solid piece activity."
-
-            # J) GOOD MOVES (Solid continuation)
-            else:
-                move_quality = "Good Move"
-                explanation = "Solid move maintaining a stable position."
-
-            if moved_by_white:
-                white_counts[move_quality] = white_counts.get(move_quality, 0) + 1
-            else:
-                black_counts[move_quality] = black_counts.get(move_quality, 0) + 1
-
-            batch_llm_queue.append({
-                'id': index - start_idx,
-                'label': move_label,
-                'mover': mover_color_str.upper(),
-                'is_user': is_user_move,
-                'piece_moved': moved_piece_name,
-                'piece_captured': captured_piece_name,
-                'status': check_str,
-                'fen_before': fen_before,
-                'fen_after': fen_after,
-                'quality': move_quality,
-                'played': move_san,
-                'best': best_move_san,
-                'stockfish_fact': explanation
-            })
-
-            reviews.append({
-                'num': move_label,
-                'quality': move_quality,
-                'explanation': explanation,
-                'fen': fen_after,
-                'to_square': to_sq_name,
-                'cpl_loss': round(exp_pts_loss * 100, 1)  # Expected Points Loss %
-            })
-    finally:
         try:
-            sf.send_quit_command()
-        except Exception:
-            pass
+            cpl = max(0, int(item.get('cpl', 0)))
+        except (TypeError, ValueError):
+            return jsonify({'error': f'Evaluated move {index + 1} has an invalid CPL.'}), 400
 
-    # Summary Statistics Calculation (Official Chess.com CAPS V2 Accuracy Formula)
-    def calc_caps_move_acc(exp_loss):
-        if exp_loss <= 0.0:
-            return 100.0
-        acc = 103.1684 * math.exp(-2.3323 * exp_loss) - 3.1684
-        return max(0.0, min(100.0, acc))
+        mover_color = 'white' if board.turn == chess.WHITE else 'black'
+        full_move_num = board.fullmove_number
+        move_label = f'{full_move_num}. {expected_san}' if mover_color == 'white' else f'{full_move_num}... {expected_san}'
+        best_move_san = None
+        best_move_uci = item.get('bestMove')
+        if isinstance(best_move_uci, str):
+            try:
+                best_move_san = board.san(chess.Move.from_uci(best_move_uci))
+            except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError):
+                best_move_san = None
+        board.push(chess_move)
+        move_opening_name = item.get('openingName')
+        if not isinstance(move_opening_name, str) or not move_opening_name.strip():
+            move_opening_name = None
+        else:
+            move_opening_name = move_opening_name.strip()
+        tactical_note = str(item.get('tacticalNote') or 'No immediate tactical event')
+        fen = item.get('fen')
+        if not isinstance(fen, str) or not fen:
+            fen = board.fen()
 
-    white_acc_scores = [calc_caps_move_acc(l) for l in white_losses] if white_losses else [100.0]
-    black_acc_scores = [calc_caps_move_acc(l) for l in black_losses] if black_losses else [100.0]
+        display_quality = quality
+        breakdown = white_breakdown if mover_color == 'white' else black_breakdown
+        breakdown[display_quality] = breakdown.get(display_quality, 0) + 1
+        if mover_color == 'white':
+            white_total_count += 1
+            if quality in (
+                MOVE_QUALITY['BOOK'],
+                MOVE_QUALITY['BEST'],
+                MOVE_QUALITY['GREAT'],
+                MOVE_QUALITY['BRILLIANT'],
+            ):
+                white_best_count += 1
+        else:
+            black_total_count += 1
+            if quality in (
+                MOVE_QUALITY['BOOK'],
+                MOVE_QUALITY['BEST'],
+                MOVE_QUALITY['GREAT'],
+                MOVE_QUALITY['BRILLIANT'],
+            ):
+                black_best_count += 1
 
-    white_accuracy = sum(white_acc_scores) / len(white_acc_scores)
-    black_accuracy = sum(black_acc_scores) / len(black_acc_scores)
+        reviews.append({
+            'num': move_label,
+            'quality': display_quality,
+            'explanation': '',
+            'fen': fen,
+            'to_square': chess.square_name(chess_move.to_square),
+            'cpl_loss': cpl,
+        })
+        coaching_items.append({
+            'ply': index,
+            'moveLabel': move_label,
+            'moveNum': item.get('moveNum', full_move_num),
+            'san': expected_san,
+            'quality': quality,
+            'cpl': cpl,
+            'bestMove': best_move_uci,
+            'bestMoveSan': best_move_san,
+            'tacticalNote': tactical_note,
+            'openingName': move_opening_name,
+            'mover': mover_color,
+        })
 
-    summary_data = {
-        'white_accuracy': round(white_accuracy, 1),
-        'black_accuracy': round(black_accuracy, 1),
-        'white_player': game.headers.get('White', 'White'),
-        'black_player': game.headers.get('Black', 'Black'),
-        'white_breakdown': white_counts,
-        'black_breakdown': black_counts
-    }
+    llm_coaching_items = coaching_items
+    api_key = request.headers.get('X-Gemini-API-Key') or os.environ.get('GEMINI_API_KEY')
+    client = None
+    if llm_coaching_items and api_key and api_key.strip():
+        try:
+            client = genai.Client(api_key=api_key.strip())
+        except Exception as error:
+            print(f"Notice: Gemini client init warning: {error}")
 
-    # =====================================================================
-    # ⚡ 1 BATCH GEMINI CALL FOR THE WHOLE GAME
-    # =====================================================================
-    if user_ai_client and batch_llm_queue:
-        prompt_items = []
-        opp_color_str = "BLACK" if target_color == "white" else "WHITE"
-
-        for item in batch_llm_queue:
-            mover_desc = f"USER ({target_color.upper()})" if item['is_user'] else f"OPPONENT ({opp_color_str})"
-            cap_info = f" | CAPTURED PIECE: {item['piece_captured']}" if item['piece_captured'] != "None" else ""
-            status_info = f" | {item['status']}" if item['status'] else ""
-
-            prompt_items.append(
-                f"Move ID {item['id']}: Move {item['label']} | Mover: {mover_desc} | "
-                f"Piece Moved: {item['piece_moved']}{cap_info}{status_info} | "
-                f"Quality: {item['quality']} | Move Context: {item['stockfish_fact']}"
+    for batch_start in range(0, len(llm_coaching_items), 15):
+        batch = llm_coaching_items[batch_start:batch_start + 15]
+        batch_comments = {}
+        if client:
+            user_color = target_color.upper()
+            opponent_color = 'BLACK' if target_color == 'white' else 'WHITE'
+            prompt_moves = [{
+                'ply': item['ply'],
+                'moveNum': item['moveNum'],
+                'san': item['san'],
+                'mover': item['mover'],
+                'quality': item['quality'],
+                'cpl': item['cpl'],
+                'bestMove': item['bestMoveSan'],
+                'openingName': item['openingName'],
+                'tacticalNote': item['tacticalNote'],
+            } for item in batch]
+            prompt = (
+                f'You are a friendly, concise chess coach. The user played {user_color}; '
+                f'the opponent played {opponent_color}. Write one natural, beginner-friendly '
+                'comment for every move. Address the user directly for their moves and describe '
+                'the opponent in third person. Do not repeat move notation or mention engines, '
+                'centipawns, CPL, or FEN. Explain each Book move specifically; use openingName '
+                'only for its own ply, never to label earlier moves retroactively. '
+                'Each comment must be 8-12 words. '
+                'Return only a JSON object mapping each move ply string to its comment.\n'
+                f'Moves: {json.dumps(prompt_moves, separators=(",", ":"))}'
             )
 
-        batch_prompt = (
-            f"You are a friendly, encouraging Grandmaster Chess Coach reviewing a game for the USER who played as {target_color.upper()}.\n\n"
-            f"STRICT COACHING GUIDELINES:\n"
-            f"1. ADAPTABLE PERSPECTIVE: The user played as {target_color.upper()}.\n"
-            f"   - For moves played by USER ({target_color.upper()}): address the user directly (e.g. 'You claim the open file!', 'Great active square for your knight!').\n"
-            f"   - For moves played by OPPONENT ({opp_color_str}): explain what your opponent did and how it affects the user (e.g. 'Your opponent advances, pressuring your knight.').\n"
-            f"2. NO ENGINE/NOTATION MENTIONS:\n"
-            f"   - NEVER mention 'Stockfish', 'Engine', 'computer', 'centipawns', 'CPL', or FEN strings.\n"
-            f"   - DO NOT repeat algebraic move notation (like 'Bxd4', 'Rad1', 'cxd5', 'Nf3') in the comment.\n"
-            f"   - Explain the strategic or tactical purpose in natural human chess terms (e.g. 'protects your king', 'pins the knight', 'missed a free pawn', 'takes the open file').\n"
-            f"3. ACCURACY & CONCISENESS:\n"
-            f"   - Ground your remark in the move Quality and Captured Piece.\n"
-            f"   - Each comment MUST be 8 to 12 words maximum, warm, punchy, and beginner-friendly.\n"
-            f"4. OUTPUT FORMAT: Output ONLY a valid JSON object mapping Move ID strings ('0', '1', '2', etc.) to the 8-12 word coach comment string.\n\n"
-            f"MOVES TO REVIEW:\n"
-            + "\n".join(prompt_items)
-        )
+            for attempt in range(3):
+                raw_text = None
+                for model in ('gemini-3.5-flash-lite', 'gemini-2.0-flash', 'gemini-1.5-flash'):
+                    try:
+                        response = client.models.generate_content(
+                            model=model,
+                            contents=prompt,
+                            config=types.GenerateContentConfig(temperature=0.2),
+                        )
+                        if response and response.text:
+                            raw_text = response.text
+                            break
+                    except Exception as model_error:
+                        print(f'Model {model} notice: {model_error}')
 
-        models_to_try = ['gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash']
-        def generate_llm_text(client, prompt, models):
-            for mod in models:
-                try:
-                    config = types.GenerateContentConfig(temperature=0.2)
-                    resp = client.models.generate_content(model=mod, contents=prompt, config=config)
-                    if resp and resp.text:
-                        return resp.text.strip()
-                except Exception as mod_err:
-                    print(f"Model {mod} notice: {str(mod_err)}")
-                    continue
-            return None
+                parsed_comments = parse_coaching_comments(raw_text)
+                for item in batch:
+                    comment = parsed_comments.get(str(item['ply']))
+                    if comment:
+                        batch_comments[item['ply']] = comment
 
-        raw_text = None
-        try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(generate_llm_text, user_ai_client, batch_prompt, models_to_try)
-                raw_text = future.result(timeout=12.0)
-        except concurrent.futures.TimeoutError:
-            print("Gemini API request timed out (12s limit). Using engine explanations.")
-        except Exception as exec_err:
-            print(f"Gemini execution notice: {exec_err}")
+                missing_plies = [item['ply'] for item in batch if item['ply'] not in batch_comments]
+                if not missing_plies:
+                    break
+                print(
+                    f'Gemini coaching batch {batch_start // 15 + 1} missing '
+                    f'{len(missing_plies)} comments; retry {attempt + 1}/3.'
+                )
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
 
-        if raw_text:
-            try:
-                if raw_text.startswith("```json"):
-                    raw_text = raw_text[7:-3].strip()
-                elif raw_text.startswith("```"):
-                    raw_text = raw_text[3:-3].strip()
+        for item in batch:
+            comment = batch_comments.get(item['ply'])
+            if not comment:
+                comment = fallback_coaching_comment(item, target_color)
+            reviews[item['ply']]['explanation'] = comment
 
-                batch_results = json.loads(raw_text)
+        if batch_start + 15 < len(llm_coaching_items):
+            time.sleep(0.25)
 
-                for item in batch_llm_queue:
-                    str_id = str(item['id'])
-                    if str_id in batch_results:
-                        reviews[item['id']]['explanation'] = batch_results[str_id]
-            except Exception as parse_err:
-                print(f"JSON parsing error: {str(parse_err)}")
-
-    has_more = (end_idx < total_moves)
-    return jsonify({
+    response_data = {
         'reviews': reviews,
+        'cache_version': REVIEW_CACHE_VERSION,
+        'openingName': opening_name,
         'player_color': target_color,
-        'summary': summary_data,
-        'total_moves': total_moves,
-        'offset': start_idx,
+        'summary': {
+            'white_accuracy': round(white_best_count / white_total_count * 100, 1) if white_total_count else 0.0,
+            'black_accuracy': round(black_best_count / black_total_count * 100, 1) if black_total_count else 0.0,
+            'white_player': white_player,
+            'black_player': black_player,
+            'white_breakdown': white_breakdown,
+            'black_breakdown': black_breakdown,
+        },
+        'total_moves': len(reviews),
+        'offset': 0,
         'limit': len(reviews),
-        'has_more': has_more
-    })
+        'has_more': False,
+        'cached': False,
+    }
+    save_review_to_cache(pgn_hash, pgn_text, target_color, response_data)
+    return jsonify(response_data)
+
+
+# =====================================================================
+# REVIEW HISTORY & CACHE ENDPOINTS
+# =====================================================================
+@app.route('/get_review_history', methods=['GET'])
+def get_review_history():
+    """Returns a list of recently reviewed games from the local SQLite cache."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        rows = conn.execute(
+            'SELECT pgn_hash, player_color, review_data, created_at FROM reviews ORDER BY created_at DESC LIMIT 50'
+        ).fetchall()
+        conn.close()
+
+        history = []
+        for pgn_hash, player_color, review_data_str, created_at in rows:
+            try:
+                data = json.loads(review_data_str)
+                if data.get('cache_version') != REVIEW_CACHE_VERSION:
+                    continue
+                summary = data.get('summary', {})
+                history.append({
+                    'pgn_hash': pgn_hash,
+                    'player_color': player_color,
+                    'white_player': summary.get('white_player', 'White'),
+                    'black_player': summary.get('black_player', 'Black'),
+                    'white_accuracy': summary.get('white_accuracy', 0),
+                    'black_accuracy': summary.get('black_accuracy', 0),
+                    'total_moves': data.get('total_moves', 0),
+                    'created_at': created_at
+                })
+            except Exception:
+                continue
+
+        return jsonify({'history': history})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/get_cached_hashes', methods=['GET'])
+def get_cached_hashes():
+    """Returns a list of all PGN hashes in the review cache for quick frontend lookup."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        rows = conn.execute('SELECT pgn_hash, review_data FROM reviews').fetchall()
+        conn.close()
+        hashes = []
+        for pgn_hash, review_data in rows:
+            try:
+                cached = json.loads(review_data)
+                if cached.get('cache_version') == REVIEW_CACHE_VERSION:
+                    hashes.append(pgn_hash)
+            except (json.JSONDecodeError, AttributeError, TypeError):
+                continue
+        return jsonify({'hashes': hashes})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
 
 
 if __name__ == '__main__':
