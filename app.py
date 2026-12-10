@@ -87,7 +87,7 @@ def handle_unexpected_exception(error):
 # SQLITE REVIEW CACHE — Persistent local storage for reviewed games
 # =====================================================================
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'chess_reviews.db')
-REVIEW_CACHE_VERSION = 12
+REVIEW_CACHE_VERSION = 13
 MOVE_QUALITY = {
     'BOOK': 'Book',
     'BRILLIANT': 'Brilliant',
@@ -719,6 +719,65 @@ def clean_commentary(raw_text, move_san=None):
     return ''
 
 
+def format_fallback_comment(move):
+    """Turn tactical facts into short prose when no provider can comment."""
+    quality = str(move.get('quality') or '').strip().casefold()
+    tactical_note = move.get('tacticalNote')
+    if not isinstance(tactical_note, str) or not tactical_note.strip():
+        tactical_note = 'No immediate tactical event'
+
+    facts = [
+        fact.strip().rstrip('.')
+        for fact in tactical_note.split(';')
+        if fact.strip()
+    ]
+    if not facts or any(fact.casefold() == 'no immediate tactical event' for fact in facts):
+        if quality == 'book':
+            return 'Standard opening theory.'
+        if quality in {'best', 'excellent', 'good'}:
+            return 'A solid, accurate continuation that maintains the position.'
+        if quality in {'inaccuracy', 'mistake', 'blunder', 'miss'}:
+            return 'Loses momentum and allows the opponent better coordination.'
+        if quality == 'brilliant':
+            return 'A resourceful move creates strong tactical and positional chances.'
+        if quality == 'great':
+            return 'A precise move improves the position and keeps pressure.'
+        return 'Maintains a playable position with useful piece activity.'
+
+    gives_check = any(fact.casefold() == 'check' for fact in facts)
+    captured_piece = next(
+        (
+            match.group(1).lower()
+            for fact in facts
+            if (match := re.fullmatch(r'captured\s+(pawn|knight|bishop|rook|queen|piece)', fact, re.I))
+        ),
+        None,
+    )
+    promotion = next(
+        (
+            match.group(1).lower()
+            for fact in facts
+            if (match := re.fullmatch(r'promotes?\s+to\s+(queen|rook|bishop|knight)', fact, re.I))
+        ),
+        None,
+    )
+    if gives_check and captured_piece:
+        return f'Delivers check while capturing the {captured_piece}.'
+    if gives_check:
+        return 'Gives check, forcing the opponent to respond carefully.'
+    if captured_piece:
+        return f'Captures the {captured_piece}, improving the material balance.'
+    if promotion:
+        return f'Promotes to a {promotion}, increasing pressure on the position.'
+    if any('recaptured' in fact.casefold() for fact in facts):
+        return 'The capture can be answered, so calculate the exchange carefully.'
+    if any('hanging' in fact.casefold() for fact in facts):
+        return 'The moved piece is vulnerable and needs adequate protection.'
+    if any('castle' in fact.casefold() for fact in facts):
+        return 'Castles to improve king safety and connect the rooks.'
+    return 'Creates a concrete tactical threat that demands a careful response.'
+
+
 class CoachingProviderError(Exception):
     """Safe provider error without credentials or raw response content."""
 
@@ -881,6 +940,134 @@ def generate_provider_comment(provider, item):
         raise CoachingProviderError('The coaching provider request failed.') from None
 
     return content.strip() if isinstance(content, str) else ''
+
+
+def _cloud_coaching_system_prompt():
+    return (
+        'You are a concise, friendly chess coach. Turn each move’s facts into natural '
+        '8–15 word coaching commentary. Never echo raw semicolon-separated facts or '
+        '"No immediate tactical event"; explain them as fluent prose. Do not repeat '
+        'the move or quality label. Return only a JSON array with one object per input, '
+        'preserving its integer id and using exactly the keys id and comment. '
+        'Examples:\n'
+        'Input: {"id": 0, "move": "16. Bxc6+", "quality": "Best", '
+        '"facts": "Check; Captured knight"}\n'
+        'Output: {"id": 0, "comment": "The bishop captures a knight with check, '
+        'forcing the king to respond immediately."}\n'
+        'Input: {"id": 1, "move": "17. O-O", "quality": "Good", '
+        '"facts": "No immediate tactical event"}\n'
+        'Output: {"id": 1, "comment": "Castling improves king safety and helps '
+        'connect the rooks for coordinated play."}\n'
+        'Input: {"id": 2, "move": "18. Qh5", "quality": "Mistake", '
+        '"facts": "The moved piece may be hanging"}\n'
+        'Output: {"id": 2, "comment": "The queen becomes vulnerable, giving the '
+        'opponent time to improve their coordination."}'
+    )
+
+
+def _is_humanized_comment(comment, item):
+    normalized_comment = re.sub(r'\s+', ' ', comment).strip().casefold()
+    normalized_note = re.sub(
+        r'\s+', ' ', str(item.get('tacticalNote') or '')
+    ).strip().casefold()
+    return bool(
+        normalized_comment
+        and ';' not in comment
+        and normalized_comment != normalized_note
+        and not re.search(r'\bno immediate tactical event\b', normalized_comment)
+    )
+
+
+def generate_cloud_batch_comments(provider, items):
+    """Generate and validate one JSON commentary batch with a cloud provider."""
+    move_payload = [
+        {
+            'id': item['ply'],
+            'move': item['moveLabel'],
+            'quality': item['quality'],
+            'facts': item['tacticalNote'],
+        }
+        for item in items
+    ]
+    system_prompt = _cloud_coaching_system_prompt()
+    user_message = json.dumps(move_payload, ensure_ascii=False)
+
+    try:
+        if provider == 'groq':
+            if not GROQ_API_KEY:
+                raise CoachingProviderError('Groq is not configured.')
+            response = _post_json(
+                'https://api.groq.com/openai/v1/chat/completions',
+                {
+                    'model': GROQ_MODEL,
+                    'temperature': 0.3,
+                    'max_tokens': 1800,
+                    'messages': [
+                        {'role': 'system', 'content': system_prompt},
+                        {'role': 'user', 'content': user_message},
+                    ],
+                },
+                {'Authorization': f'Bearer {GROQ_API_KEY}'},
+            )
+            raw_response = response['choices'][0]['message']['content']
+        elif provider == 'gemini':
+            if not GEMINI_API_KEY:
+                raise CoachingProviderError('Gemini is not configured.')
+            client = genai.Client(api_key=GEMINI_API_KEY)
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=user_message,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    temperature=0.3,
+                    max_output_tokens=1800,
+                    response_mime_type='application/json',
+                ),
+            )
+            raw_response = response.text if response else None
+        else:
+            raise CoachingProviderError('Unsupported cloud coaching provider.')
+
+        if not isinstance(raw_response, str) or not raw_response.strip():
+            raise CoachingProviderError('The cloud provider returned empty commentary.')
+        parsed_response = json.loads(raw_response)
+        if not isinstance(parsed_response, list):
+            raise CoachingProviderError('The cloud provider returned invalid batch JSON.')
+
+        items_by_id = {item['ply']: item for item in items}
+        comments_by_id = {}
+        for entry in parsed_response:
+            if not isinstance(entry, dict):
+                raise CoachingProviderError('The cloud provider returned an invalid comment.')
+            move_id = entry.get('id')
+            raw_comment = entry.get('comment')
+            if (
+                isinstance(move_id, bool)
+                or not isinstance(move_id, int)
+                or move_id not in items_by_id
+                or not isinstance(raw_comment, str)
+                or move_id in comments_by_id
+            ):
+                raise CoachingProviderError('The cloud provider returned an invalid comment.')
+            item = items_by_id[move_id]
+            comment = clean_commentary(raw_comment, item['san'])
+            if not _is_humanized_comment(comment, item):
+                raise CoachingProviderError('The cloud provider returned unusable commentary.')
+            comments_by_id[move_id] = comment
+
+        if set(comments_by_id) != set(items_by_id):
+            raise CoachingProviderError('The cloud provider returned an incomplete batch.')
+        return comments_by_id
+    except CoachingProviderError:
+        raise
+    except Exception as error:
+        app.logger.warning(
+            'Cloud coaching provider %s batch failed: %s (%s)',
+            provider,
+            type(error).__name__,
+            _redact_provider_secrets(error),
+        )
+        raise CoachingProviderError('The cloud coaching batch failed.') from None
 
 
 def get_coaching_provider_candidates():
@@ -1103,41 +1290,49 @@ def generate_coaching():
         return jsonify({'error': 'Server coaching provider is not configured correctly.'}), 503
 
     used_provider = None
-    successful_commentary_count = 0
-    try:
-        for batch_start in range(0, len(coaching_items), 15):
-            batch = coaching_items[batch_start:batch_start + 15]
-            for item in batch:
-                comment = ''
-                for provider in provider_candidates:
+    for batch_start in range(0, len(coaching_items), 25):
+        batch = coaching_items[batch_start:batch_start + 25]
+        unresolved = list(batch)
+        for provider in provider_candidates:
+            if not unresolved:
+                break
+
+            if provider == 'ollama':
+                remaining = []
+                for item in unresolved:
                     try:
                         raw_comment = generate_provider_comment(provider, item)
                         comment = clean_commentary(raw_comment, item['san'])
-                        if not comment:
-                            raise CoachingProviderError('The provider returned empty commentary.')
+                        if not _is_humanized_comment(comment, item):
+                            raise CoachingProviderError('The provider returned unusable commentary.')
                     except CoachingProviderError:
                         app.logger.warning(
                             f"{provider} failed for move {item['san']}, trying next provider..."
                         )
+                        remaining.append(item)
                         continue
 
                     used_provider = used_provider or provider
-                    successful_commentary_count += 1
-                    break
+                    reviews[item['ply']]['explanation'] = comment
+                unresolved = remaining
+                continue
 
-                if not comment:
-                    comment = (
-                        item['tacticalNote'].strip()
-                        if isinstance(item.get('tacticalNote'), str) and item['tacticalNote'].strip()
-                        else 'Solid continuation.'
+            try:
+                batch_comments = generate_cloud_batch_comments(provider, unresolved)
+            except CoachingProviderError:
+                for item in unresolved:
+                    app.logger.warning(
+                        f"{provider} failed for move {item['san']}, trying next provider..."
                     )
-                reviews[item['ply']]['explanation'] = comment
+                continue
 
-        if coaching_items and successful_commentary_count == 0:
-            raise CoachingProviderError('All coaching providers failed.')
-    except CoachingProviderError:
-        app.logger.exception('Coaching error details:')
-        return jsonify({'error': 'AI coaching is temporarily unavailable. Please try again later.'}), 503
+            used_provider = used_provider or provider
+            for item in unresolved:
+                reviews[item['ply']]['explanation'] = batch_comments[item['ply']]
+            unresolved = []
+
+        for item in unresolved:
+            reviews[item['ply']]['explanation'] = format_fallback_comment(item)
 
     response_data = {
         'reviews': reviews,
