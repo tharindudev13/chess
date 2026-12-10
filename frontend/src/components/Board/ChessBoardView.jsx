@@ -244,7 +244,7 @@ export default function ChessBoardView({
           lightSquareStyle: { backgroundColor: '#edeed1' },
           allowDragging: allowMoves,
           showAnimations,
-          animationDurationInMs: 200,
+          animationDurationInMs: 280,
           onPieceDrop: ({ sourceSquare, targetSquare }) =>
             handlePieceDrop({ sourceSquare, targetSquare }),
           onSquareClick: ({ square }) => onSquareClick({ square }),

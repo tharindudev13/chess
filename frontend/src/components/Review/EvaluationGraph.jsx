@@ -1,4 +1,5 @@
 import { MOVE_QUALITY, QUALITY_COLORS, normalizeMoveQuality } from '../../utils/constants';
+import { formatEvaluationLabel } from '../../utils/formatEvaluation';
 
 const WIDTH = 640;
 const HEIGHT = 100;
@@ -49,6 +50,11 @@ export default function EvaluationGraph({
   const points = evaluations.map((item, index) => ({
     ...getPoint(index, evaluations.length, item.evalCp),
     evalCp: item.evalCp,
+    normalizedEval: item.normalizedEval,
+    mateIn: item.mateIn,
+    evalLabel: item.evalLabel,
+    isCheckmate: item.isCheckmate,
+    san: item.san,
     moveIndex: item.moveIndex,
     quality: normalizeMoveQuality(item.quality ?? reviews?.[item.moveIndex]?.quality),
   }));
@@ -74,7 +80,7 @@ export default function EvaluationGraph({
           </h3>
           {selectedPoint && (
             <span className="font-mono text-xs text-[#d4d4d8]">
-              {selectedPoint.evalCp > 0 ? '+' : ''}{(selectedPoint.evalCp / 100).toFixed(1)}
+              {formatEvaluationLabel(selectedPoint)}
             </span>
           )}
         </div>

@@ -1,4 +1,9 @@
 import { motion } from 'framer-motion';
+import {
+  formatEvaluationLabel,
+  getEvaluationSign,
+  isMateEvaluation,
+} from '../../utils/formatEvaluation';
 
 export default function EvalBar({ evaluation, boardOrientation = 'white' }) {
   // evaluation: { type: 'cp' | 'mate', value: number }
@@ -8,16 +13,23 @@ export default function EvalBar({ evaluation, boardOrientation = 'white' }) {
   let displayText = '0.0';
 
   if (evaluation) {
-    if (evaluation.type === 'mate') {
-      whitePercent = evaluation.value > 0 ? 96 : 4;
-      displayText = `M${Math.abs(evaluation.value)}`;
+    const value = Number(evaluation.value);
+    const normalizedEval = Number.isFinite(evaluation.normalizedEval)
+      ? evaluation.normalizedEval
+      : evaluation.type === 'mate'
+        ? value
+        : value / 100;
+    const isMateSentinel = Number.isFinite(normalizedEval) && Math.abs(normalizedEval) >= 99;
+
+    if (isMateEvaluation(evaluation) || isMateSentinel) {
+      const sign = getEvaluationSign(evaluation);
+      whitePercent = sign > 0 ? 100 : sign < 0 ? 0 : 50;
     } else {
       // Clamp centipawns to ±500 for display
-      const cp = Math.max(-500, Math.min(500, evaluation.value));
+      const cp = Math.max(-500, Math.min(500, Number.isFinite(value) ? value : 0));
       whitePercent = 50 + (cp / 500) * 45; // Maps -500..500 to 5..95
-      displayText = (evaluation.value / 100).toFixed(1);
-      if (evaluation.value > 0) displayText = `+${displayText}`;
     }
+    displayText = formatEvaluationLabel(evaluation);
   }
 
   const isWhiteAhead = whitePercent >= 50;

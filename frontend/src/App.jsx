@@ -57,6 +57,10 @@ export default function App() {
     localStorage.setItem(ACTIVE_TAB_STORAGE_KEY, activeTab);
   }, [activeTab]);
 
+  useEffect(() => {
+    localStorage.removeItem('gemini_api_key');
+  }, []);
+
   // Automatically fall back to arena if user loses authorization for terminal
   useEffect(() => {
     if (activeTab === 'terminal' && !showNextMove) {
@@ -68,11 +72,13 @@ export default function App() {
   const handleTabChange = useCallback((tab) => {
     setHintSquares(null);
     setMoveBadge(null);
+    if (tab === 'review') setEvaluation(null);
     setActiveTab(tab);
   }, []);
 
   // Automatically update Stockfish position evaluation whenever the board FEN changes (debounced 150ms)
   useEffect(() => {
+    if (activeTab === 'review') return undefined;
     let isMounted = true;
     const timer = setTimeout(() => {
       getEngineSuggestion({ fen })
@@ -88,7 +94,7 @@ export default function App() {
       isMounted = false;
       clearTimeout(timer);
     };
-  }, [fen]);
+  }, [fen, activeTab]);
 
   // Handle piece drop on board
   const handlePieceDrop = useCallback(
@@ -205,7 +211,7 @@ export default function App() {
                     lastMove={lastMove}
                     moveBadge={activeTab === 'review' ? moveBadge : null}
                     allowMoves={!isOver}
-                    showAnimations={activeTab !== 'review'}
+                    showAnimations
                     turn={currentTurn}
                   />
                 </div>
@@ -284,6 +290,7 @@ export default function App() {
                 >
                   <ReviewPanel
                     onLoadFen={handleLoadFen}
+                    onEvaluationChange={setEvaluation}
                     onLoadBadge={setMoveBadge}
                     onOrientationChange={setBoardOrientation}
                     onPlayersChange={setReviewPlayers}

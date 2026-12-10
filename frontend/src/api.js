@@ -1,6 +1,6 @@
 import { API_BASE } from './utils/constants';
 
-async function post(endpoint, body, customHeaders = {}, timeoutMs = 300000) {
+async function post(endpoint, body, timeoutMs = 300000) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -9,7 +9,6 @@ async function post(endpoint, body, customHeaders = {}, timeoutMs = 300000) {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...customHeaders,
       },
       body: JSON.stringify(body),
       signal: controller.signal,
@@ -59,38 +58,20 @@ export function validateHumanMove(fen, move) {
 
 /** Check SQLite for a previously completed review of this PGN. */
 export function reviewGame(pgn, playerColor = null, username = null) {
-  const apiKey = localStorage.getItem('gemini_api_key');
-  const headers = apiKey ? { 'X-Gemini-API-Key': apiKey } : {};
   const body = { pgn };
   if (playerColor) body.player_color = playerColor;
   if (username) body.username = username;
-  return post('/review_game', body, headers);
+  return post('/review_game', body);
 }
 
 /** Attach AI coaching to a client-evaluated game and persist the finished review. */
-export function generateCoaching(pgn, moves, playerColor = null, username = null, openingName = null) {
-  const apiKey = localStorage.getItem('gemini_api_key');
-  const headers = apiKey ? { 'X-Gemini-API-Key': apiKey } : {};
-  const body = { pgn, moves };
-  if (playerColor) body.player_color = playerColor;
-  if (username) body.username = username;
-  if (openingName) body.openingName = openingName;
-  return post('/generate_coaching', body, headers);
+export function generateCoaching(pgn, moves) {
+  return post('/generate_coaching', { pgn, moves });
 }
 
 /** Fetch recent games from Chess.com for a given username */
 export function fetchUserGames(username) {
   return post('/fetch_user_games', { username });
-}
-
-/** Fetch local desktop configuration including saved Gemini API Key */
-export function getConfig() {
-  return fetch(`${API_BASE}/get_config`).then((res) => res.json());
-}
-
-/** Persist Gemini API Key locally on user's desktop */
-export function saveConfig(gemini_api_key) {
-  return post('/save_config', { gemini_api_key });
 }
 
 /** Fetch review history from local SQLite cache */

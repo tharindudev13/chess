@@ -8,7 +8,6 @@ import {
   AlertCircle,
   User,
   RefreshCw,
-  Key,
   ChevronLeft,
   ChevronRight,
   SkipBack,
@@ -24,8 +23,7 @@ import CoachCommentary from './CoachCommentary';
 import EvaluationGraph from './EvaluationGraph';
 import GameResultModal from './GameResultModal';
 import SkeletonLoader from '../ui/SkeletonLoader';
-import GeminiKeyModal from '../ui/GeminiKeyModal';
-import { reviewGame, generateCoaching, fetchUserGames, getConfig, getCachedHashes } from '../../api';
+import { reviewGame, generateCoaching, fetchUserGames, getCachedHashes } from '../../api';
 import {
   analyzeGamePgn,
   evaluateFen,
@@ -221,12 +219,21 @@ function GameListItem({ g, cachedHashes, onSelect }) {
   );
 }
 
-export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChange, onPlayersChange, onUsernameChange, addToast }) {
+export default function ReviewPanel({
+  onLoadFen,
+  onEvaluationChange,
+  onLoadBadge,
+  onOrientationChange,
+  onPlayersChange,
+  onUsernameChange,
+  addToast,
+}) {
   const [savedReview] = useState(loadSavedReview);
   const [pgn, setPgn] = useState(savedReview?.pgn || '');
   const [reviews, setReviews] = useState(savedReview?.reviews || null);
   const [summary, setSummary] = useState(savedReview?.summary || null);
   const [openingName, setOpeningName] = useState(savedReview?.openingName || null);
+  const [commentaryProvider, setCommentaryProvider] = useState(savedReview?.provider || null);
   const [gameMetadata, setGameMetadata] = useState(savedReview?.gameMetadata || null);
   const [evaluationGraph, setEvaluationGraph] = useState(savedReview?.evaluationGraph || null);
   const [isLoadingGraph, setIsLoadingGraph] = useState(false);
@@ -253,10 +260,6 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
   const [isFetchingGames, setIsFetchingGames] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
   const GAMES_PER_PAGE = 10;
-
-  // ── Gemini Key Modal State ──
-  const [showKeyModal, setShowKeyModal] = useState(false);
-  const [pendingPgn, setPendingPgn] = useState(null);
 
   // ── Review Cache State ──
   const [cachedHashes, setCachedHashes] = useState(new Set());
@@ -295,7 +298,15 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
       onLoadFen?.(savedMove.fen);
       onLoadBadge?.({ square: savedMove.to_square, quality: savedMove.quality });
     }
-  }, [savedReview, selectedMoveIndex, onLoadFen, onLoadBadge, onOrientationChange, onPlayersChange]);
+  }, [
+    savedReview,
+    selectedMoveIndex,
+    onLoadFen,
+    onEvaluationChange,
+    onLoadBadge,
+    onOrientationChange,
+    onPlayersChange,
+  ]);
 
   useEffect(() => {
     if (!reviews?.length || !pgn) return;
@@ -304,6 +315,7 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
       reviews,
       summary,
       openingName,
+      provider: commentaryProvider,
       gameMetadata,
       whiteElo: gameMetadata?.players?.white?.rating ?? null,
       blackElo: gameMetadata?.players?.black?.rating ?? null,
@@ -317,6 +329,7 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
     reviews,
     summary,
     openingName,
+    commentaryProvider,
     gameMetadata,
     evaluationGraph,
     selectedMoveIndex,
@@ -346,10 +359,26 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
         const board = new Chess(history[0]?.before || game.fen());
         const positionEvaluations = [];
         const playedMoves = [];
+        const evaluateCurrentPosition = async () => {
+          const evaluation = await evaluateFen(board.fen(), 8, controller.signal);
+          if (!board.isCheckmate()) {
+            return { ...evaluation, normalizedEval: evaluation.evalCp / 100 };
+          }
+
+          const result = board.turn() === 'w' ? '0-1' : '1-0';
+          return {
+            ...evaluation,
+            evalCp: result === '1-0' ? 10000 : -10000,
+            normalizedEval: result === '1-0' ? 100 : -100,
+            mateIn: 0,
+            evalLabel: result,
+            isCheckmate: true,
+          };
+        };
 
         for (const move of history) {
           if (controller.signal.aborted) return;
-          positionEvaluations.push(await evaluateFen(board.fen(), 8, controller.signal));
+          positionEvaluations.push(await evaluateCurrentPosition());
           playedMoves.push(`${move.from}${move.to}${move.promotion || ''}`);
           const playedMove = board.move({
             from: move.from,
@@ -359,10 +388,15 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
           if (!playedMove) throw new Error(`Could not replay move ${move.san} for the evaluation graph.`);
         }
 
-        positionEvaluations.push(await evaluateFen(board.fen(), 8, controller.signal));
+        positionEvaluations.push(await evaluateCurrentPosition());
         const points = reviews.map((move, moveIndex) => ({
           moveIndex,
           evalCp: positionEvaluations[moveIndex + 1].evalCp,
+          normalizedEval: positionEvaluations[moveIndex + 1].normalizedEval,
+          mateIn: positionEvaluations[moveIndex + 1].mateIn,
+          evalLabel: positionEvaluations[moveIndex + 1].evalLabel,
+          isCheckmate: positionEvaluations[moveIndex + 1].isCheckmate,
+          san: history[moveIndex].san,
           bestMove: positionEvaluations[moveIndex].bestMove,
           playedMove: playedMoves[moveIndex],
         }));
@@ -391,13 +425,25 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
     if (selectedMoveIndex === null || !reviews?.[selectedMoveIndex]) return;
     const move = reviews[selectedMoveIndex];
     const position = evaluationGraph?.[selectedMoveIndex];
+    onEvaluationChange?.(
+      Number.isFinite(position?.evalCp)
+        ? {
+          type: 'cp',
+          value: position.evalCp,
+          normalizedEval: position.normalizedEval,
+          mateIn: position.mateIn,
+          evalLabel: position.evalLabel,
+          isCheckmate: position.isCheckmate,
+        }
+        : null,
+    );
     onLoadBadge?.({
       square: move.to_square,
       quality: move.quality,
       bestMove: position?.bestMove,
       playedMove: position?.playedMove,
     });
-  }, [evaluationGraph, selectedMoveIndex, reviews, onLoadBadge]);
+  }, [evaluationGraph, selectedMoveIndex, reviews, onEvaluationChange, onLoadBadge]);
 
   // Client-side Text-to-Speech (Web Speech API)
   const speakExplanation = useCallback((text) => {
@@ -414,15 +460,7 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
     }
   }, [isMuted]);
 
-  // Sync desktop config on mount
   useEffect(() => {
-    getConfig().then((data) => {
-      if (data?.gemini_api_key) {
-        localStorage.setItem('gemini_api_key', data.gemini_api_key);
-      }
-    }).catch((err) => console.warn('Config fetch notice:', err));
-
-    // Load cached review hashes for badge display
     getCachedHashes().then((data) => {
       if (data?.hashes) setCachedHashes(new Set(data.hashes));
     }).catch(() => { });
@@ -483,14 +521,17 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
     setReviews(null);
     setSummary(null);
     setOpeningName(null);
+    setCommentaryProvider(null);
     setGameMetadata(null);
     setEvaluationGraph(null);
     setSelectedMoveIndex(null);
     setShowResultPopup(false);
     setProgress({ current: 0, total: 0, stage: 'cache' });
+    onEvaluationChange?.(null);
 
     try {
       let data = await reviewGame(pgnToReview.trim(), playerColorPreference, chesscomUser);
+      let locallyDetectedOpening = null;
       if (abortController.signal.aborted) return;
 
       if (!data.cached) {
@@ -500,22 +541,18 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
           abortController.signal
         );
         if (abortController.signal.aborted) return;
+        locallyDetectedOpening = analysis.openingName;
         setOpeningName(analysis.openingName);
         setProgress({ current: analysis.moves.length, total: analysis.moves.length, stage: 'coaching' });
-        data = await generateCoaching(
-          pgnToReview.trim(),
-          analysis.moves,
-          playerColorPreference,
-          chesscomUser,
-          analysis.openingName
-        );
+        data = await generateCoaching(pgnToReview.trim(), analysis.moves);
       }
 
       if (abortController.signal.aborted) return;
       setReviews(data.reviews || []);
       setSummary(data.summary || null);
-      setOpeningName(data.openingName || null);
-      const color = data.player_color || playerColorPreference || 'white';
+      setOpeningName(data.openingName || locallyDetectedOpening || null);
+      setCommentaryProvider(data.provider || null);
+      const color = playerColorPreference || data.player_color || 'white';
       const metadata = getGameMetadata(pgnToReview.trim(), color, gameDetails, data.summary);
       setGameMetadata(metadata);
       setViewMode('overview'); // Open Game Overview
@@ -542,20 +579,23 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
       }).catch(() => { });
     } catch (err) {
       if (abortController.signal.aborted) return;
-      if (err.status === 401 || err.message?.includes('Gemini API key')) {
-        setPendingPgn(pgnToReview);
-        setShowKeyModal(true);
-      } else {
-        setError(err.message || 'Game review failed');
-        addToast?.('Review failed: ' + (err.message || 'Error'), 'error');
-      }
+      setError(err.message || 'Game review failed');
+      addToast?.('Review failed: ' + (err.message || 'Error'), 'error');
     } finally {
       if (reviewAbortController.current === abortController) {
         reviewAbortController.current = null;
         setIsLoading(false);
       }
     }
-  }, [chesscomUser, onLoadFen, onLoadBadge, onOrientationChange, onPlayersChange, addToast]);
+  }, [
+    chesscomUser,
+    onLoadFen,
+    onEvaluationChange,
+    onLoadBadge,
+    onOrientationChange,
+    onPlayersChange,
+    addToast,
+  ]);
 
   const handleReviewClick = () => {
     if (!pgn.trim()) {
@@ -603,6 +643,11 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
   }, [reviews, selectedMoveIndex, viewMode, handleMoveSelect]);
 
   const selectedMove = reviews && selectedMoveIndex !== null ? reviews[selectedMoveIndex] : null;
+  const commentaryProviderLabel = commentaryProvider === 'ollama'
+    ? 'Ollama (Local)'
+    : commentaryProvider
+      ? `${commentaryProvider.charAt(0).toUpperCase()}${commentaryProvider.slice(1)}`
+      : null;
 
   const handleAnalyzeAnotherGame = useCallback(() => {
     graphAbortController.current?.abort();
@@ -611,33 +656,19 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
     setReviews(null);
     setSummary(null);
     setOpeningName(null);
+    setCommentaryProvider(null);
     setGameMetadata(null);
     setEvaluationGraph(null);
     setSelectedMoveIndex(null);
     setShowResultPopup(false);
     setError(null);
     setViewMode('overview');
+    onEvaluationChange?.(null);
     onLoadBadge?.(null);
-  }, [onLoadBadge]);
+  }, [onEvaluationChange, onLoadBadge]);
 
   return (
     <>
-      <GeminiKeyModal
-        isOpen={showKeyModal}
-        onClose={() => {
-          setShowKeyModal(false);
-          setPendingPgn(null);
-        }}
-        onSuccess={() => {
-          setShowKeyModal(false);
-          addToast?.('API Key saved!', 'success');
-          if (pendingPgn) {
-            executeReview(pendingPgn);
-            setPendingPgn(null);
-          }
-        }}
-      />
-
       <WindowFrame
         title="AI Game Review Coach"
         icon={<FileText size={16} />}
@@ -670,22 +701,11 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
               >
                 {/* ── Chess.com Account Linking Header ── */}
                 <div className="p-3.5 rounded-xl bg-bg-surface/70 border border-border-glass space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <User size={15} className="text-accent-cyan" />
-                      <span className="text-xs font-heading font-semibold text-text-primary tracking-wider uppercase">
-                        Chess.com Account Linking
-                      </span>
-                    </div>
-
-                    <button
-                      onClick={() => setShowKeyModal(true)}
-                      title="Configure Gemini API Key"
-                      className="flex items-center gap-1 px-2 py-1 rounded-lg bg-white/5 border border-white/10 text-text-muted hover:text-accent-cyan text-[11px] font-mono transition-all"
-                    >
-                      <Key size={12} />
-                      API Key
-                    </button>
+                  <div className="flex items-center gap-2">
+                    <User size={15} className="text-accent-cyan" />
+                    <span className="text-xs font-heading font-semibold text-text-primary tracking-wider uppercase">
+                      Chess.com Account Linking
+                    </span>
                   </div>
 
                   {chesscomUser ? (
@@ -832,19 +852,6 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
                   </motion.div>
                 )}
 
-                {!localStorage.getItem('gemini_api_key') && (
-                  <button
-                    onClick={() => setShowKeyModal(true)}
-                    className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-accent-cyan/10 border border-accent-cyan/20 text-accent-cyan hover:bg-accent-cyan/15 transition-all text-xs font-heading font-medium"
-                  >
-                    <span className="flex items-center gap-2">
-                      <Key size={13} className="text-accent-cyan" />
-                      Configure Gemini API key for better explanations
-                    </span>
-                    <span className="text-[11px] font-semibold underline opacity-80">Setup →</span>
-                  </button>
-                )}
-
                 <motion.button
                   onClick={handleReviewClick}
                   disabled={!pgn.trim()}
@@ -896,18 +903,6 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
                 className="flex min-h-0 flex-1 flex-col gap-3"
               >
 
-                {!localStorage.getItem('gemini_api_key') && !isLoading && viewMode === 'overview' && (
-                  <button
-                    onClick={() => setShowKeyModal(true)}
-                    className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-accent-cyan/10 border border-accent-cyan/20 text-accent-cyan hover:bg-accent-cyan/15 transition-all text-xs font-heading font-medium"
-                  >
-                    <span className="flex items-center gap-2">
-                      <Key size={13} className="text-accent-cyan" />
-                      Configure Gemini API key for better explanations
-                    </span>
-                    <span className="text-[11px] font-semibold underline opacity-80">Setup →</span>
-                  </button>
-                )}
                 {/* ── Mode Switcher & TTS Voice Button ── */}
                 <div className="flex flex-shrink-0 items-center justify-between gap-2 border-b border-white/10 pb-1.5">
                   <div className="flex gap-1 rounded-lg border border-border-glass bg-bg-surface/80 p-0.5">
@@ -967,6 +962,13 @@ export default function ReviewPanel({ onLoadFen, onLoadBadge, onOrientationChang
                     className="flex min-h-0 flex-1 flex-col"
                   >
                     <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
+                      {commentaryProviderLabel && (
+                        <div className="flex justify-end">
+                          <span className="rounded-full border border-[#2e2e2e] bg-[#1e1e1e] px-2 py-1 text-[10px] text-[#a1a1aa]">
+                            Commentary: {commentaryProviderLabel}
+                          </span>
+                        </div>
+                      )}
                       {openingName && (
                         <div className="flex items-center gap-2 rounded-lg border border-[#3a3a3a] bg-[#1e1e1e] px-3 py-1.5 text-xs text-[#d4d4d8]">
                           <span>{openingName}</span>

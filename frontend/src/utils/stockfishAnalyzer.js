@@ -59,8 +59,10 @@ function handleWorkerMessage({ data }) {
 
     const rawScore = Number(scoreMatch[2]);
     if (scoreMatch[1] === 'mate') {
-      activeEvaluation.latestWhiteCp = (activeEvaluation.isWhiteToMove ? 1 : -1)
-        * (rawScore > 0 ? 10000 : -10000);
+      const scoreSign = rawScore === 0
+        ? (activeEvaluation.isWhiteToMove ? -1 : 1)
+        : Math.sign(rawScore) * (activeEvaluation.isWhiteToMove ? 1 : -1);
+      activeEvaluation.latestWhiteCp = scoreSign * 10000;
       activeEvaluation.latestMate = rawScore * (activeEvaluation.isWhiteToMove ? 1 : -1);
     } else {
       activeEvaluation.latestWhiteCp = activeEvaluation.isWhiteToMove ? rawScore : -rawScore;
@@ -244,7 +246,8 @@ export async function analyzeGamePgn(pgnString, onProgress = () => {}, signal) {
 
       const tacticalNote = isBook ? 'Standard opening theory' : getTacticalNote(board, playedMove);
       const evalAfter = await evaluateFen(fen, 12, signal);
-      const whiteCpAfter = board.isCheckmate()
+      const isCheckmate = board.isCheckmate();
+      const whiteCpAfter = isCheckmate
         ? (move.color === 'w' ? 10000 : -10000)
         : evalAfter.evalCp;
       const moverIsWhite = move.color === 'w';
@@ -285,6 +288,10 @@ export async function analyzeGamePgn(pgnString, onProgress = () => {}, signal) {
         quality,
         cpl,
         winDrop,
+        evalCp: whiteCpAfter,
+        normalizedEval: whiteCpAfter / 100,
+        mateIn: isCheckmate ? 0 : evalAfter.mateIn,
+        evalLabel: isCheckmate ? (move.color === 'w' ? '1-0' : '0-1') : undefined,
         bestMove: evalBefore.bestMove,
         openingName: moveOpeningName,
         tacticalNote,

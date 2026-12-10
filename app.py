@@ -6,10 +6,13 @@ import concurrent.futures
 import io
 import json
 import hashlib
+import re
 import sqlite3
+import threading
 import time
 import urllib.request
 import urllib.error
+from urllib.parse import urlsplit
 import chess
 import chess.pgn
 from flask import Flask, request, jsonify
@@ -21,14 +24,45 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+LLM_PROVIDER = os.environ.get('LLM_PROVIDER', 'ollama').strip().lower()
+_default_ollama_url = 'http://localhost:11434/api/chat'
+_configured_ollama_url = (
+    os.environ.get('OLLAMA_URL', _default_ollama_url).strip()
+    or _default_ollama_url
+)
+_ollama_url_parts = urlsplit(_configured_ollama_url)
+_ollama_path = _ollama_url_parts.path.rstrip('/')
+if not _ollama_path.endswith('/api/chat'):
+    _ollama_path = f'{_ollama_path}/api/chat' if _ollama_path else '/api/chat'
+OLLAMA_URL = _ollama_url_parts._replace(path=_ollama_path).geturl()
+OLLAMA_MODEL = os.environ.get('OLLAMA_MODEL', 'chess-coach').strip() or 'chess-coach'
+GROQ_API_KEY = os.environ.get('GROQ_API_KEY', '').strip()
+GROQ_MODEL = os.environ.get('GROQ_MODEL', 'qwen/qwen3.8-27b')
+GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
+GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-3.8-flash')
+FRONTEND_URL = os.environ.get('FRONTEND_URL', '').strip()
+MAX_COACHING_PGN_LENGTH = 100_000
+MAX_COACHING_MOVES = 400
+MAX_COACHING_NOTE_LENGTH = 500
+COACHING_RATE_LIMIT = 10
+COACHING_RATE_WINDOW = 600
+_coaching_rate_lock = threading.Lock()
+_coaching_rate_hits = {}
+
 app = Flask(__name__)
-CORS(app, resources={r"/*": {"origins": "*"}})
+app.config['MAX_CONTENT_LENGTH'] = 1_000_000
+allowed_origins = [
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    *[origin.strip().rstrip('/') for origin in FRONTEND_URL.split(',') if origin.strip()],
+]
+CORS(app, resources={r"/*": {"origins": allowed_origins}})
 
 # =====================================================================
 # SQLITE REVIEW CACHE — Persistent local storage for reviewed games
 # =====================================================================
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'chess_reviews.db')
-REVIEW_CACHE_VERSION = 10
+REVIEW_CACHE_VERSION = 12
 MOVE_QUALITY = {
     'BOOK': 'Book',
     'BRILLIANT': 'Brilliant',
@@ -280,40 +314,6 @@ def is_piece_sacrificed(board_before, move):
                 return True
 
     return False
-
-
-# =====================================================================
-# CONFIG & PERSISTENT GEMINI API KEY MANAGEMENT FOR DESKTOP
-# =====================================================================
-@app.route('/get_config', methods=['GET'])
-def get_config():
-    """Returns local desktop configuration including saved Gemini API Key."""
-    api_key = os.environ.get('GEMINI_API_KEY', '')
-    return jsonify({'gemini_api_key': api_key})
-
-@app.route('/save_config', methods=['POST'])
-def save_config():
-    """Persists Gemini API Key to local .env file on user's desktop."""
-    data = request.json or {}
-    api_key = data.get('gemini_api_key', '').strip()
-
-    if api_key:
-        os.environ['GEMINI_API_KEY'] = api_key
-        try:
-            env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
-            lines = []
-            if os.path.exists(env_path):
-                with open(env_path, 'r', encoding='utf-8') as f:
-                    lines = [l for l in f.readlines() if not l.startswith('GEMINI_API_KEY=')]
-            lines.append(f'GEMINI_API_KEY={api_key}\n')
-            with open(env_path, 'w', encoding='utf-8') as f:
-                f.writelines(lines)
-        except Exception as e:
-            print(f"Warning: Failed to save .env file: {e}")
-        return jsonify({'success': True, 'message': 'API key saved locally.'})
-    else:
-        os.environ.pop('GEMINI_API_KEY', None)
-        return jsonify({'success': True, 'message': 'API key cleared.'})
 
 
 # =====================================================================
@@ -610,74 +610,257 @@ def review_game():
     return jsonify({'cached': False})
 
 
-def parse_coaching_comments(raw_text):
-    """Parse a JSON object from model output, allowing a surrounding code fence."""
+def clean_commentary(raw_text, move_san=None):
+    """Keep only a concise coaching explanation, never model reasoning or boilerplate."""
     if not isinstance(raw_text, str):
-        return {}
+        return ''
 
-    text = raw_text.strip()
-    if text.startswith('```'):
-        text = text.split('\n', 1)[-1].rsplit('```', 1)[0].strip()
+    text = re.sub(r'<think>.*?</think>', '', raw_text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r'```(?:\w+)?|```', '', text)
+    text = re.sub(r'<[^>]+>', '', text)
+    text = re.sub(
+        r'^\s*Move:\s*[^|]+\|\s*Quality:\s*[^|]+\|\s*Facts:\s*[^|]+\s*',
+        '',
+        text,
+        flags=re.IGNORECASE,
+    )
+    if move_san:
+        text = re.sub(
+            rf'^\s*(?:\d+\.(?:\.\.)?\s*)?{re.escape(move_san)}(?:\s+(?:is|was))?\s*[:,-]?\s*',
+            '',
+            text,
+            flags=re.IGNORECASE,
+        )
+    text = re.sub(
+        r'^\s*(?:Book|Brilliant|Great|Best|Excellent|Good|Inaccuracy|Miss|Mistake|Blunder)'
+        r'(?:\s+move)?\s*[:,-]\s*',
+        '',
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r'^\s*(?:This|That|It)\s+(?:was\s+)?(?:a|an)\s+'
+        r'(?:Book|Brilliant|Great|Best|Excellent|Good|Inaccuracy|Miss|Mistake|Blunder)'
+        r'\s+move[,;:-]\s*',
+        '',
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r'\bPlay\s+[^.!?]+\s+instead[.!?]?', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'\s+', ' ', text).strip(' \t\r\n"\'`')
+    words = text.split()
+    if len(words) > 14:
+        text = ' '.join(words[:14]).rstrip('.,;:')
+        if text and text[-1] not in '.!?':
+            text += '.'
+    if text:
+        return text
+    if raw_text.strip():
+        return re.sub(
+            r'<think>.*?</think>',
+            '',
+            raw_text,
+            flags=re.IGNORECASE | re.DOTALL,
+        ).strip()
+    return ''
 
+
+class CoachingProviderError(Exception):
+    """Safe provider error without credentials or raw response content."""
+
+
+class OllamaConnectionError(CoachingProviderError):
+    """The configured Ollama endpoint could not be reached."""
+
+
+def _post_json(url, payload, headers=None, timeout=90):
+    request_headers = {'Content-Type': 'application/json'}
+    if headers:
+        request_headers.update(headers)
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode('utf-8'),
+        headers=request_headers,
+        method='POST',
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return json.loads(response.read().decode('utf-8'))
+
+
+def _coaching_system_prompt():
+    return (
+        'You are a friendly, concise chess coach. Explain the tactical or positional '
+        'consequence of the move using the supplied facts. Do not repeat the move or '
+        'quality label, do not add a heading, and do not end with a "Play X instead" '
+        'sign-off. Return one clear explanation of 6-14 words only.'
+    )
+
+
+def _redact_provider_secrets(value, max_length=1000):
+    text = str(value)
+    for secret in (GROQ_API_KEY, GEMINI_API_KEY):
+        if secret:
+            text = text.replace(secret, '[REDACTED]')
+    text = re.sub(r'(?i)(Bearer\s+)[^\s,;"\']+', r'\1[REDACTED]', text)
+    return text[:max_length]
+
+
+def _log_ollama_exception(error, details):
+    safe_error = RuntimeError(
+        f'{type(error).__name__}: {_redact_provider_secrets(details)}'
+    )
     try:
-        start = text.index('{')
-        parsed, _ = json.JSONDecoder().raw_decode(text[start:])
-    except (ValueError, json.JSONDecodeError):
-        return {}
-
-    if not isinstance(parsed, dict):
-        return {}
-    return {
-        str(key): value.strip()
-        for key, value in parsed.items()
-        if isinstance(value, str) and value.strip()
-    }
+        raise safe_error.with_traceback(error.__traceback__) from None
+    except RuntimeError:
+        app.logger.exception('Coaching error details:')
 
 
-def fallback_coaching_comment(item, target_color):
-    """Build readable coaching without exposing internal tactical notes."""
-    label = item['moveLabel']
-    quality = item['quality']
-    actor = 'You' if item['mover'] == target_color else 'Your opponent'
-    best_move = item.get('bestMoveSan')
+def generate_provider_comment(provider, item):
+    """Request one concise move explanation from the configured server-side provider."""
+    system_prompt = _coaching_system_prompt()
+    user_message = (
+        f"Move: {item['san']} | Quality: {item['quality']} | "
+        f"Facts: {item['tacticalNote']}"
+    )
+    try:
+        if provider == 'ollama':
+            data = _post_json(OLLAMA_URL, {
+                'model': OLLAMA_MODEL,
+                'stream': False,
+                'messages': [
+                    {'role': 'system', 'content': system_prompt},
+                    {'role': 'user', 'content': user_message},
+                ],
+            }, timeout=120)
+            raw_text = (data.get('message') or {}).get('content') or data.get('response') or ''
+            app.logger.warning(
+                'Ollama response data: %s',
+                _redact_provider_secrets(json.dumps(data, ensure_ascii=False), max_length=4000),
+            )
+            app.logger.warning(
+                'Ollama extracted raw_text: %s',
+                _redact_provider_secrets(raw_text, max_length=4000),
+            )
+            content = raw_text
+        elif provider == 'groq':
+            if not GROQ_API_KEY:
+                raise CoachingProviderError('Groq is not configured.')
+            response = _post_json(
+                'https://api.groq.com/openai/v1/chat/completions',
+                {
+                    'model': GROQ_MODEL,
+                    'temperature': 0.3,
+                    'max_tokens': 60,
+                    'messages': [
+                        {'role': 'system', 'content': system_prompt},
+                        {'role': 'user', 'content': user_message},
+                    ],
+                },
+                {'Authorization': f'Bearer {GROQ_API_KEY}'},
+            )
+            content = response['choices'][0]['message']['content']
+        elif provider == 'gemini':
+            if not GEMINI_API_KEY:
+                raise CoachingProviderError('Gemini is not configured.')
+            client = genai.Client(api_key=GEMINI_API_KEY)
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=user_message,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    temperature=0.3,
+                    max_output_tokens=60,
+                ),
+            )
+            content = response.text if response else None
+        else:
+            raise CoachingProviderError('The configured coaching provider is unsupported.')
+    except urllib.error.HTTPError as error:
+        try:
+            response_body = error.read().decode('utf-8', errors='replace')
+        except OSError:
+            response_body = '<response body unavailable>'
+        if provider == 'ollama':
+            _log_ollama_exception(
+                error,
+                f'HTTP status {error.code}, response: {response_body}',
+            )
+        else:
+            app.logger.error(
+                'Coaching provider %s failed: %s, HTTP status %s, response: %s',
+                provider,
+                type(error).__name__,
+                error.code,
+                _redact_provider_secrets(response_body),
+            )
+        raise CoachingProviderError('The coaching provider request failed.') from None
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+        reason = getattr(error, 'reason', error)
+        if provider == 'ollama':
+            _log_ollama_exception(error, f'Connection reason: {reason}')
+            raise OllamaConnectionError('Ollama is unreachable.') from None
+        app.logger.error(
+            'Coaching provider %s connection failed: %s, reason: %s',
+            provider,
+            type(error).__name__,
+            _redact_provider_secrets(reason),
+        )
+        raise CoachingProviderError('The coaching provider could not be reached.') from None
+    except CoachingProviderError:
+        raise
+    except Exception as error:
+        if provider == 'ollama':
+            _log_ollama_exception(error, f'Reason: {error}')
+            raise CoachingProviderError('The coaching provider request failed.') from None
+        app.logger.error(
+            'Coaching provider %s failed: %s, reason: %s',
+            provider,
+            type(error).__name__,
+            _redact_provider_secrets(error),
+        )
+        raise CoachingProviderError('The coaching provider request failed.') from None
 
-    if quality == MOVE_QUALITY['BOOK']:
-        opening_name = item.get('openingName')
-        if opening_name:
-            return f'{label} follows the {opening_name}, supporting its typical development plan.'
-        return f'{label} follows opening principles and supports central control.'
-    if quality == MOVE_QUALITY['BRILLIANT']:
-        return f'{actor} found a brilliant sacrifice with {label}, creating strong attacking chances.'
-    if quality == MOVE_QUALITY['GREAT']:
-        return f"{actor} found a great move with {label}, changing the game's direction."
-    if quality == MOVE_QUALITY['BEST']:
-        return f'{actor} played {label}, keeping the position well coordinated.'
-    if quality == MOVE_QUALITY['EXCELLENT']:
-        return f'{actor} played {label}, an excellent continuation that preserves the position.'
-    if quality == MOVE_QUALITY['GOOD']:
-        return f'{actor} played {label}, a solid move that maintains good piece activity.'
-    if quality == MOVE_QUALITY['MISS']:
-        suggestion = f' {best_move} was the stronger choice.' if best_move else ' Look for a way to keep the advantage.'
-        return f'{actor} missed an opportunity with {label}.{suggestion}'
-    if quality == MOVE_QUALITY['INACCURACY']:
-        suggestion = f' {best_move} was more precise.' if best_move else ' A more active continuation was available.'
-        return f'{actor} played {label} inaccurately.{suggestion}'
-    if quality == MOVE_QUALITY['MISTAKE']:
-        suggestion = f' {best_move} would have kept the position solid.' if best_move else ' Choose a safer continuation next time.'
-        return f'{actor} made a mistake with {label}.{suggestion}'
-    suggestion = f' {best_move} was needed to avoid serious trouble.' if best_move else ' Take extra care to protect your position.'
-    return f'{actor} blundered with {label}.{suggestion}'
+    return content.strip() if isinstance(content, str) else ''
+
+
+def get_cloud_fallback_provider():
+    if GROQ_API_KEY:
+        return 'groq'
+    if GEMINI_API_KEY:
+        return 'gemini'
+    return None
+
+
+def consume_coaching_rate_limit(client_ip):
+    now = time.monotonic()
+    cutoff = now - COACHING_RATE_WINDOW
+    with _coaching_rate_lock:
+        for ip, timestamps in list(_coaching_rate_hits.items()):
+            fresh = [timestamp for timestamp in timestamps if timestamp > cutoff]
+            if fresh:
+                _coaching_rate_hits[ip] = fresh
+            else:
+                del _coaching_rate_hits[ip]
+        timestamps = _coaching_rate_hits.setdefault(client_ip or 'unknown', [])
+        if len(timestamps) >= COACHING_RATE_LIMIT:
+            return False
+        timestamps.append(now)
+        return True
 
 
 @app.route('/generate_coaching', methods=['POST'])
 def generate_coaching():
     """Add coaching to client-evaluated moves and persist the completed review."""
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Request body must be a JSON object.'}), 400
     pgn_text = data.get('pgn', '')
     if not isinstance(pgn_text, str) or not pgn_text.strip():
         return jsonify({'error': 'PGN string cannot be empty.'}), 400
 
     pgn_text = pgn_text.strip()
+    if len(pgn_text) > MAX_COACHING_PGN_LENGTH:
+        return jsonify({'error': 'PGN exceeds the maximum supported size.'}), 413
     if not pgn_text.startswith('['):
         pgn_text = f'[Event "Review"]\n[Result "*"]\n\n{pgn_text}'
 
@@ -694,10 +877,14 @@ def generate_coaching():
     moves = data.get('moves')
     if not isinstance(moves, list):
         return jsonify({'error': 'Evaluated moves must be a list.'}), 400
+    if len(moves) > MAX_COACHING_MOVES:
+        return jsonify({'error': 'Game exceeds the maximum supported move count.'}), 413
 
     pgn_moves = list(game.mainline_moves())
     if len(moves) != len(pgn_moves):
         return jsonify({'error': 'Evaluated move count does not match the PGN.'}), 400
+    if moves and not consume_coaching_rate_limit(request.remote_addr):
+        return jsonify({'error': 'Coaching request limit reached. Try again later.'}), 429
 
     req_color = str(data.get('player_color') or '').lower()
     req_user = str(data.get('username') or '').lower()
@@ -765,7 +952,9 @@ def generate_coaching():
             move_opening_name = None
         else:
             move_opening_name = move_opening_name.strip()
-        tactical_note = str(item.get('tacticalNote') or 'No immediate tactical event')
+        tactical_note = item.get('tacticalNote') or 'No immediate tactical event'
+        if not isinstance(tactical_note, str) or len(tactical_note) > MAX_COACHING_NOTE_LENGTH:
+            return jsonify({'error': f'Evaluated move {index + 1} has an invalid tactical note.'}), 400
         fen = item.get('fen')
         if not isinstance(fen, str) or not fen:
             fen = board.fen()
@@ -814,87 +1003,45 @@ def generate_coaching():
             'mover': mover_color,
         })
 
-    llm_coaching_items = coaching_items
-    api_key = request.headers.get('X-Gemini-API-Key') or os.environ.get('GEMINI_API_KEY')
-    client = None
-    if llm_coaching_items and api_key and api_key.strip():
-        try:
-            client = genai.Client(api_key=api_key.strip())
-        except Exception as error:
-            print(f"Notice: Gemini client init warning: {error}")
+    if not opening_name:
+        opening_name = next(
+            (item['openingName'] for item in reversed(coaching_items) if item['openingName']),
+            None,
+        )
 
-    for batch_start in range(0, len(llm_coaching_items), 15):
-        batch = llm_coaching_items[batch_start:batch_start + 15]
-        batch_comments = {}
-        if client:
-            user_color = target_color.upper()
-            opponent_color = 'BLACK' if target_color == 'white' else 'WHITE'
-            prompt_moves = [{
-                'ply': item['ply'],
-                'moveNum': item['moveNum'],
-                'san': item['san'],
-                'mover': item['mover'],
-                'quality': item['quality'],
-                'cpl': item['cpl'],
-                'bestMove': item['bestMoveSan'],
-                'openingName': item['openingName'],
-                'tacticalNote': item['tacticalNote'],
-            } for item in batch]
-            prompt = (
-                f'You are a friendly, concise chess coach. The user played {user_color}; '
-                f'the opponent played {opponent_color}. Write one natural, beginner-friendly '
-                'comment for every move. Address the user directly for their moves and describe '
-                'the opponent in third person. Do not repeat move notation or mention engines, '
-                'centipawns, CPL, or FEN. Explain each Book move specifically; use openingName '
-                'only for its own ply, never to label earlier moves retroactively. '
-                'Each comment must be 8-12 words. '
-                'Return only a JSON object mapping each move ply string to its comment.\n'
-                f'Moves: {json.dumps(prompt_moves, separators=(",", ":"))}'
-            )
+    if LLM_PROVIDER not in ('ollama', 'groq', 'gemini'):
+        return jsonify({'error': 'Server coaching provider is not configured correctly.'}), 503
 
-            for attempt in range(3):
-                raw_text = None
-                for model in ('gemini-3.5-flash-lite', 'gemini-2.0-flash', 'gemini-1.5-flash'):
-                    try:
-                        response = client.models.generate_content(
-                            model=model,
-                            contents=prompt,
-                            config=types.GenerateContentConfig(temperature=0.2),
-                        )
-                        if response and response.text:
-                            raw_text = response.text
-                            break
-                    except Exception as model_error:
-                        print(f'Model {model} notice: {model_error}')
+    active_provider = LLM_PROVIDER
+    try:
+        for batch_start in range(0, len(coaching_items), 15):
+            batch = coaching_items[batch_start:batch_start + 15]
+            for item in batch:
+                try:
+                    raw_comment = generate_provider_comment(active_provider, item)
+                except OllamaConnectionError:
+                    active_provider = get_cloud_fallback_provider()
+                    if not active_provider:
+                        raise CoachingProviderError('No cloud fallback is configured.')
+                    app.logger.info('Ollama unavailable; using configured cloud coaching provider.')
+                    raw_comment = generate_provider_comment(active_provider, item)
 
-                parsed_comments = parse_coaching_comments(raw_text)
-                for item in batch:
-                    comment = parsed_comments.get(str(item['ply']))
-                    if comment:
-                        batch_comments[item['ply']] = comment
-
-                missing_plies = [item['ply'] for item in batch if item['ply'] not in batch_comments]
-                if not missing_plies:
-                    break
-                print(
-                    f'Gemini coaching batch {batch_start // 15 + 1} missing '
-                    f'{len(missing_plies)} comments; retry {attempt + 1}/3.'
-                )
-                if attempt < 2:
-                    time.sleep(0.5 * (attempt + 1))
-
-        for item in batch:
-            comment = batch_comments.get(item['ply'])
-            if not comment:
-                comment = fallback_coaching_comment(item, target_color)
-            reviews[item['ply']]['explanation'] = comment
-
-        if batch_start + 15 < len(llm_coaching_items):
-            time.sleep(0.25)
+                comment = clean_commentary(raw_comment, item['san'])
+                if not comment:
+                    comment = (
+                        item['tacticalNote'].strip()
+                        if isinstance(item.get('tacticalNote'), str) and item['tacticalNote'].strip()
+                        else 'Solid continuation.'
+                    )
+                reviews[item['ply']]['explanation'] = comment
+    except CoachingProviderError:
+        app.logger.exception('Coaching error details:')
+        return jsonify({'error': 'AI coaching is temporarily unavailable. Please try again later.'}), 503
 
     response_data = {
         'reviews': reviews,
         'cache_version': REVIEW_CACHE_VERSION,
+        'provider': active_provider,
         'openingName': opening_name,
         'player_color': target_color,
         'summary': {
