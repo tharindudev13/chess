@@ -1,6 +1,7 @@
 import os
 import shutil
 import platform
+import posixpath
 import tarfile
 import concurrent.futures
 import io
@@ -13,10 +14,12 @@ import time
 import urllib.request
 import urllib.error
 from urllib.parse import urlsplit
+import requests
 import chess
 import chess.pgn
 from flask import Flask, request, jsonify
 from flask_cors import CORS
+from werkzeug.exceptions import HTTPException
 from stockfish import Stockfish
 from google import genai
 from google.genai import types
@@ -24,7 +27,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-LLM_PROVIDER = os.environ.get('LLM_PROVIDER', 'ollama').strip().lower()
+LLM_PROVIDER = os.environ.get('LLM_PROVIDER', 'auto').strip().lower()
 _default_ollama_url = 'http://localhost:11434/api/chat'
 _configured_ollama_url = (
     os.environ.get('OLLAMA_URL', _default_ollama_url).strip()
@@ -35,11 +38,18 @@ _ollama_path = _ollama_url_parts.path.rstrip('/')
 if not _ollama_path.endswith('/api/chat'):
     _ollama_path = f'{_ollama_path}/api/chat' if _ollama_path else '/api/chat'
 OLLAMA_URL = _ollama_url_parts._replace(path=_ollama_path).geturl()
+_ollama_base_path = _ollama_path[:-len('/api/chat')].rstrip('/')
+OLLAMA_BASE_URL = _ollama_url_parts._replace(
+    path=_ollama_base_path,
+    query='',
+    fragment='',
+).geturl().rstrip('/')
+OLLAMA_TAGS_URL = f'{OLLAMA_BASE_URL}/api/tags'
 OLLAMA_MODEL = os.environ.get('OLLAMA_MODEL', 'chess-coach').strip() or 'chess-coach'
 GROQ_API_KEY = os.environ.get('GROQ_API_KEY', '').strip()
-GROQ_MODEL = os.environ.get('GROQ_MODEL', 'qwen/qwen3.8-27b')
+GROQ_MODEL = os.environ.get('GROQ_MODEL', 'llama-3.1-8b-instant')
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
-GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-3.8-flash')
+GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-3.5-flash-lite')
 FRONTEND_URL = os.environ.get('FRONTEND_URL', '').strip()
 MAX_COACHING_PGN_LENGTH = 100_000
 MAX_COACHING_MOVES = 400
@@ -57,6 +67,21 @@ allowed_origins = [
     *[origin.strip().rstrip('/') for origin in FRONTEND_URL.split(',') if origin.strip()],
 ]
 CORS(app, resources={r"/*": {"origins": allowed_origins}})
+
+
+@app.route('/', methods=['GET', 'HEAD'])
+def health_check():
+    return jsonify({'status': 'ok', 'service': 'checkmate-ai-backend'}), 200
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_exception(error):
+    if isinstance(error, HTTPException):
+        return jsonify({'error': error.description}), error.code or 500
+
+    app.logger.error('Unhandled application exception: %s', type(error).__name__)
+    return jsonify({'error': 'Internal server error'}), 500
+
 
 # =====================================================================
 # SQLITE REVIEW CACHE — Persistent local storage for reviewed games
@@ -133,31 +158,49 @@ def ensure_stockfish_linux(base_dir):
 
     bin_dir = os.path.join(base_dir, "bin")
     local_bin = os.path.join(bin_dir, "stockfish")
-    if os.path.exists(local_bin):
+    if os.path.isfile(local_bin):
         return local_bin
+
+    extracted_dir = os.path.join(bin_dir, "stockfish-ubuntu-x86-64")
+    binary_path = os.path.join(extracted_dir, "stockfish-ubuntu-x86-64")
+    if os.path.isfile(binary_path):
+        os.chmod(binary_path, 0o755)
+        return binary_path
 
     print("Stockfish not found on Linux/Render. Downloading binary automatically...")
     os.makedirs(bin_dir, exist_ok=True)
     tar_path = os.path.join(bin_dir, "stockfish.tar")
-    url = "https://github.com/official-stockfish/Stockfish/releases/latest/download/stockfish-ubuntu-x86-64-avx2.tar"
+    url = "https://github.com/official-stockfish/Stockfish/releases/latest/download/stockfish-ubuntu-x86-64.tar"
     try:
         urllib.request.urlretrieve(url, tar_path)
         with tarfile.open(tar_path, "r:*") as tar:
-            for member in tar.getmembers():
-                if "stockfish-ubuntu" in member.name and not member.isdir():
-                    f = tar.extractfile(member)
-                    if f:
-                        with open(local_bin, "wb") as out:
-                            out.write(f.read())
-                        os.chmod(local_bin, 0o755)
-                        print(f"Stockfish binary downloaded successfully to {local_bin}")
-                        break
+            binary_member = next(
+                (
+                    member for member in tar.getmembers()
+                    if posixpath.basename(member.name) == "stockfish-ubuntu-x86-64"
+                    and member.isfile()
+                ),
+                None,
+            )
+            if binary_member is None:
+                raise FileNotFoundError("Stockfish binary was not present in the release archive.")
+
+            source = tar.extractfile(binary_member)
+            if source is None:
+                raise OSError("Stockfish binary could not be read from the release archive.")
+
+            os.makedirs(extracted_dir, exist_ok=True)
+            with source, open(binary_path, "wb") as destination:
+                shutil.copyfileobj(source, destination)
+            os.chmod(binary_path, 0o755)
+            return binary_path
+    except Exception as e:
+        if os.path.exists(binary_path):
+            os.remove(binary_path)
+        app.logger.error("Stockfish download/extraction failed: %s", type(e).__name__)
+    finally:
         if os.path.exists(tar_path):
             os.remove(tar_path)
-        if os.path.exists(local_bin):
-            return local_bin
-    except Exception as e:
-        print(f"Failed auto-downloading Stockfish binary on Render: {e}")
 
     return None
 
@@ -175,7 +218,7 @@ def get_stockfish_path():
         base_dir = os.path.abspath('.')
 
     local_bin = os.path.join(base_dir, "bin", "stockfish")
-    if os.path.exists(local_bin):
+    if os.path.isfile(local_bin):
         return local_bin
 
     # 3. Known Linux installation paths on Render / Ubuntu
@@ -206,6 +249,7 @@ def get_stockfish_path():
     return "stockfish"
 
 STOCKFISH_PATH = get_stockfish_path()
+print(f"STOCKFISH_PATH={STOCKFISH_PATH}", flush=True)
 
 def create_stockfish(depth=18):
     """Creates a Stockfish engine instance optimized for high-performance local desktop execution."""
@@ -448,6 +492,26 @@ def validate_human_move():
 # =====================================================================
 # FEATURE 5: FETCH RECENT CHESS.COM GAMES BY USERNAME (At least 10 games + detailed outcome reasons)
 # =====================================================================
+def fetch_chesscom_json(url):
+    req = urllib.request.Request(
+        url,
+        headers={'User-Agent': 'CheckMateAI/1.0'},
+    )
+    with urllib.request.urlopen(req) as response:
+        status_code = getattr(response, 'status', None)
+        if status_code is None:
+            status_code = response.getcode()
+        if status_code != 200:
+            raise urllib.error.HTTPError(
+                url,
+                status_code,
+                'Chess.com API returned an unsuccessful status.',
+                getattr(response, 'headers', None),
+                None,
+            )
+        return json.loads(response.read().decode('utf-8'))
+
+
 @app.route('/fetch_user_games', methods=['POST'])
 def fetch_user_games():
     data = request.json or {}
@@ -458,12 +522,7 @@ def fetch_user_games():
 
     try:
         archives_url = f"https://api.chess.com/pub/player/{username}/games/archives"
-        req = urllib.request.Request(
-            archives_url,
-            headers={'User-Agent': 'ChessWorkspaceApp/1.0'}
-        )
-        with urllib.request.urlopen(req) as resp:
-            archives_data = json.loads(resp.read().decode('utf-8'))
+        archives_data = fetch_chesscom_json(archives_url)
 
         archives = archives_data.get('archives', [])
         if not archives:
@@ -473,15 +532,10 @@ def fetch_user_games():
         # Collect up to 50 recent games across recent monthly archives for pagination
         for archive_url in reversed(archives):
             try:
-                req_month = urllib.request.Request(
-                    archive_url,
-                    headers={'User-Agent': 'ChessWorkspaceApp/1.0'}
-                )
-                with urllib.request.urlopen(req_month) as resp_month:
-                    month_data = json.loads(resp_month.read().decode('utf-8'))
-                    month_games = month_data.get('games', [])
-                    # Append in reverse order (newest first)
-                    raw_games.extend(reversed(month_games))
+                month_data = fetch_chesscom_json(archive_url)
+                month_games = month_data.get('games', [])
+                # Append in reverse order (newest first)
+                raw_games.extend(reversed(month_games))
             except Exception:
                 continue
 
@@ -724,14 +778,20 @@ def generate_provider_comment(provider, item):
     )
     try:
         if provider == 'ollama':
-            data = _post_json(OLLAMA_URL, {
-                'model': OLLAMA_MODEL,
-                'stream': False,
-                'messages': [
-                    {'role': 'system', 'content': system_prompt},
-                    {'role': 'user', 'content': user_message},
-                ],
-            }, timeout=120)
+            response = requests.post(
+                OLLAMA_URL,
+                json={
+                    'model': OLLAMA_MODEL,
+                    'stream': False,
+                    'messages': [
+                        {'role': 'system', 'content': system_prompt},
+                        {'role': 'user', 'content': user_message},
+                    ],
+                },
+                timeout=(3, 120),
+            )
+            response.raise_for_status()
+            data = response.json()
             raw_text = (data.get('message') or {}).get('content') or data.get('response') or ''
             app.logger.warning(
                 'Ollama response data: %s',
@@ -823,12 +883,38 @@ def generate_provider_comment(provider, item):
     return content.strip() if isinstance(content, str) else ''
 
 
-def get_cloud_fallback_provider():
-    if GROQ_API_KEY:
-        return 'groq'
-    if GEMINI_API_KEY:
-        return 'gemini'
-    return None
+def get_coaching_provider_candidates():
+    provider_order = ('ollama', 'gemini', 'groq')
+    if LLM_PROVIDER == 'auto':
+        ordered_providers = provider_order
+    elif LLM_PROVIDER in provider_order:
+        ordered_providers = (LLM_PROVIDER,) + tuple(
+            provider for provider in provider_order if provider != LLM_PROVIDER
+        )
+    else:
+        raise CoachingProviderError('The configured coaching provider is unsupported.')
+
+    configured = {
+        'ollama': True,
+        'gemini': bool(GEMINI_API_KEY),
+        'groq': bool(GROQ_API_KEY),
+    }
+    candidates = [provider for provider in ordered_providers if configured[provider]]
+
+    if 'ollama' in candidates:
+        try:
+            response = requests.get(OLLAMA_TAGS_URL, timeout=1.0)
+            if response.status_code != 200:
+                app.logger.info(
+                    'Ollama health check returned HTTP %s; skipping it for this request.',
+                    response.status_code,
+                )
+                candidates.remove('ollama')
+        except requests.RequestException:
+            app.logger.info('Ollama is unreachable; skipping it for this request.')
+            candidates.remove('ollama')
+
+    return candidates
 
 
 def consume_coaching_rate_limit(client_ip):
@@ -1009,24 +1095,36 @@ def generate_coaching():
             None,
         )
 
-    if LLM_PROVIDER not in ('ollama', 'groq', 'gemini'):
+    try:
+        provider_candidates = (
+            get_coaching_provider_candidates() if coaching_items else []
+        )
+    except CoachingProviderError:
         return jsonify({'error': 'Server coaching provider is not configured correctly.'}), 503
 
-    active_provider = LLM_PROVIDER
+    used_provider = None
+    successful_commentary_count = 0
     try:
         for batch_start in range(0, len(coaching_items), 15):
             batch = coaching_items[batch_start:batch_start + 15]
             for item in batch:
-                try:
-                    raw_comment = generate_provider_comment(active_provider, item)
-                except OllamaConnectionError:
-                    active_provider = get_cloud_fallback_provider()
-                    if not active_provider:
-                        raise CoachingProviderError('No cloud fallback is configured.')
-                    app.logger.info('Ollama unavailable; using configured cloud coaching provider.')
-                    raw_comment = generate_provider_comment(active_provider, item)
+                comment = ''
+                for provider in provider_candidates:
+                    try:
+                        raw_comment = generate_provider_comment(provider, item)
+                        comment = clean_commentary(raw_comment, item['san'])
+                        if not comment:
+                            raise CoachingProviderError('The provider returned empty commentary.')
+                    except CoachingProviderError:
+                        app.logger.warning(
+                            f"{provider} failed for move {item['san']}, trying next provider..."
+                        )
+                        continue
 
-                comment = clean_commentary(raw_comment, item['san'])
+                    used_provider = used_provider or provider
+                    successful_commentary_count += 1
+                    break
+
                 if not comment:
                     comment = (
                         item['tacticalNote'].strip()
@@ -1034,6 +1132,9 @@ def generate_coaching():
                         else 'Solid continuation.'
                     )
                 reviews[item['ply']]['explanation'] = comment
+
+        if coaching_items and successful_commentary_count == 0:
+            raise CoachingProviderError('All coaching providers failed.')
     except CoachingProviderError:
         app.logger.exception('Coaching error details:')
         return jsonify({'error': 'AI coaching is temporarily unavailable. Please try again later.'}), 503
@@ -1041,7 +1142,7 @@ def generate_coaching():
     response_data = {
         'reviews': reviews,
         'cache_version': REVIEW_CACHE_VERSION,
-        'provider': active_provider,
+        'provider': used_provider,
         'openingName': opening_name,
         'player_color': target_color,
         'summary': {
