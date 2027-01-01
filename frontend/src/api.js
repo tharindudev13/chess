@@ -1,8 +1,14 @@
 import { API_BASE } from './utils/constants';
 
-async function post(endpoint, body, timeoutMs = 300000) {
+async function post(endpoint, body, timeoutMs = 300000, signal) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const abortFromSignal = () => controller.abort();
+  if (signal?.aborted) {
+    abortFromSignal();
+  } else {
+    signal?.addEventListener('abort', abortFromSignal, { once: true });
+  }
 
   try {
     const res = await fetch(`${API_BASE}${endpoint}`, {
@@ -25,11 +31,13 @@ async function post(endpoint, body, timeoutMs = 300000) {
     return data;
   } catch (err) {
     if (err.name === 'AbortError') {
+      if (signal?.aborted) throw err;
       throw new Error('Game review request timed out. Please try again.');
     }
     throw err;
   } finally {
     clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', abortFromSignal);
   }
 }
 
@@ -40,15 +48,15 @@ async function post(endpoint, body, timeoutMs = 300000) {
  * @param {string} params.color       – Player color ('white' | 'black')
  * @param {string} [params.opponent_move] – Optional opponent move in SAN/UCI
  */
-export function getEngineSuggestion({ fen, color = 'white', opponent_move }) {
+export function getEngineSuggestion({ fen, color = 'white', opponent_move, signal }) {
   const body = { fen, color };
   if (opponent_move) body.opponent_move = opponent_move;
-  return post('/get_suggestion', body);
+  return post('/get_suggestion', body, 300000, signal);
 }
 
 /** Get engine move for bot play */
-export function getEngineMove(fen) {
-  return post('/get_engine_move', { fen });
+export function getEngineMove(fen, { signal } = {}) {
+  return post('/get_engine_move', { fen }, 300000, signal);
 }
 
 /** Validate a human move in pass-and-play */

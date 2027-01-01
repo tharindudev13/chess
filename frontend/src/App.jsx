@@ -26,20 +26,26 @@ export default function App() {
     return ['arena', 'terminal', 'review'].includes(savedTab) ? savedTab : 'arena';
   });
   const [evaluation, setEvaluation] = useState(null);
+  const [evaluationFen, setEvaluationFen] = useState(null);
   const [hintSquares, setHintSquares] = useState(null);
   const [moveBadge, setMoveBadge] = useState(null);
   const [boardOrientation, setBoardOrientation] = useState('white');
+  const [playerColor, setPlayerColor] = useState('white');
+  const [matchMode, setMatchMode] = useState('bot');
   const [reviewPlayers, setReviewPlayers] = useState({ white: null, black: null });
   const [isMatchActive, setIsMatchActive] = useState(false);
   const [reviewBoardVisible, setReviewBoardVisible] = useState(false);
   const [selectedReviewMove, setSelectedReviewMove] = useState(null);
   const [mobileTimeline, setMobileTimeline] = useState(null);
   const [gameOverReason, setGameOverReason] = useState(null);
+  const [reviewPgn, setReviewPgn] = useState(null);
   const [linkedUsername, setLinkedUsername] = useState(localStorage.getItem('chesscom_username') || '');
   const { addToast, ToastContainer } = useToast();
 
   const {
     fen,
+    game,
+    history,
     lastMove,
     turn,
     gameStatus,
@@ -75,19 +81,25 @@ export default function App() {
     setMoveBadge(null);
     setMobileTimeline(null);
     setSelectedReviewMove(null);
-    if (tab === 'review') setEvaluation(null);
+    if (tab === 'review') {
+      setEvaluation(null);
+      setEvaluationFen(null);
+    }
     setActiveTab(tab);
   }, []);
 
   // Automatically update Stockfish position evaluation whenever the board FEN changes (debounced 150ms)
   useEffect(() => {
-    if (activeTab === 'review') return undefined;
+    if (activeTab === 'review' || gameOverReason || isGameOver()) return undefined;
     let isMounted = true;
+    const controller = new AbortController();
+    setEvaluationFen(null);
     const timer = setTimeout(() => {
-      getEngineSuggestion({ fen })
+      getEngineSuggestion({ fen, signal: controller.signal })
         .then((data) => {
           if (isMounted && data.evaluation) {
             setEvaluation(data.evaluation);
+            setEvaluationFen(fen);
           }
         })
         .catch(() => {});
@@ -96,8 +108,9 @@ export default function App() {
     return () => {
       isMounted = false;
       clearTimeout(timer);
+      controller.abort();
     };
-  }, [fen, activeTab]);
+  }, [fen, activeTab, gameOverReason, isGameOver]);
 
   // Handle piece drop on board
   const handlePieceDrop = useCallback(
@@ -129,14 +142,36 @@ export default function App() {
   const handleReset = useCallback(() => {
     reset();
     setEvaluation(null);
+    setEvaluationFen(null);
     setHintSquares(null);
     setMoveBadge(null);
     setGameOverReason(null);
+    setPlayerColor('white');
+    setBoardOrientation('white');
   }, [reset]);
 
   // Handle clock timeout
   const handleTimeout = useCallback(() => {
     setGameOverReason('timeout');
+  }, []);
+
+  const handleGameEnd = useCallback((reason) => {
+    setGameOverReason(reason);
+  }, []);
+
+  const handleReviewCurrentGame = useCallback(() => {
+    const pgn = game.pgn();
+    if (!pgn) {
+      addToast?.('There are no moves to review yet.', 'info');
+      return;
+    }
+    localStorage.removeItem('chess-active-review-v1');
+    setReviewPgn(pgn);
+    handleTabChange('review');
+  }, [game, addToast, handleTabChange]);
+
+  const consumeReviewPgn = useCallback(() => {
+    setReviewPgn(null);
   }, []);
 
   // Handle hint squares from Next Move Terminal
@@ -150,7 +185,15 @@ export default function App() {
   }, [loadFen]);
 
   const currentTurn = turn();
-  const isOver = isGameOver() || gameOverReason === 'timeout';
+  const isOver = isGameOver() || Boolean(gameOverReason);
+  const isGameOverNow = useCallback(() => isOver, [isOver]);
+  const playerTurnColor = playerColor === 'white' ? 'w' : 'b';
+  const allowBoardMoves = !isOver && (
+    activeTab !== 'arena'
+    || !isMatchActive
+    || matchMode !== 'bot'
+    || currentTurn === playerTurnColor
+  );
   const getPlayerDisplay = (color) => {
     const savedPlayer = activeTab === 'review'
       ? reviewPlayers[color === 'w' ? 'white' : 'black']
@@ -199,7 +242,7 @@ export default function App() {
                 : null
               : lastMove}
             moveBadge={moveBadge}
-            allowMoves={!isOver}
+            allowMoves={allowBoardMoves}
             showAnimations
             turn={currentTurn}
             topPlayer={topPlayer}
@@ -238,13 +281,23 @@ export default function App() {
                 >
                   <MatchArena
                     fen={fen}
+                    evaluation={evaluation}
+                    evaluationFen={evaluationFen}
                     turn={turn}
                     gameStatus={gameStatus}
-                    isGameOver={() => isOver}
+                    isGameOver={isGameOverNow}
                     onMakeMove={handleEngineMove}
                     onReset={handleReset}
                     onTimeout={handleTimeout}
+                    onGameEnd={handleGameEnd}
+                    onReviewGame={handleReviewCurrentGame}
                     onGameActiveChange={setIsMatchActive}
+                    onGameModeChange={setMatchMode}
+                    onPlayerColorChange={setPlayerColor}
+                    onBoardOrientationChange={setBoardOrientation}
+                    playerColor={playerColor}
+                    moveCount={history.length}
+                    gameOverReason={gameOverReason}
                     addToast={addToast}
                   />
                 </motion.div>
@@ -280,6 +333,9 @@ export default function App() {
                 >
                   <ReviewPanel
                     onBack={() => handleTabChange('arena')}
+                    initialPgn={reviewPgn}
+                    initialPgnPlayerColor={playerColor}
+                    onInitialPgnConsumed={consumeReviewPgn}
                     onLoadFen={handleLoadFen}
                     onEvaluationChange={setEvaluation}
                     onLoadBadge={setMoveBadge}

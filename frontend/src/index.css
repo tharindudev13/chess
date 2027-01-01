@@ -298,6 +298,13 @@ body {
   box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
 }
 
+@media (min-width: 768px) {
+  .mobile-review-action-bar,
+  .mobile-review-overview-overlay {
+    display: none !important;
+  }
+}
+
 /* ── Move Quality Colors ── */
 .quality-brilliant { color: #1baca6; }
 .quality-great { color: #5c8bb0; }

@@ -19,7 +19,7 @@ export default function Workspace({
             <h1 className="font-heading text-xl font-bold text-text-primary tracking-wide">
               CheckMate.ai
             </h1>
-            <span className="text-xs text-text-dim font-mono ml-2 hidden sm:inline">AI COACH v1.1.0</span>
+            <span className="text-xs text-text-dim font-mono ml-2 hidden sm:inline">AI COACH v1.1.1</span>
           </div>
           {headerAction}
         </div>

@@ -250,6 +250,9 @@ function GameListItem({ g, cachedHashes, onSelect }) {
 
 export default function ReviewPanel({
   onBack,
+  initialPgn,
+  initialPgnPlayerColor,
+  onInitialPgnConsumed,
   onLoadFen,
   onEvaluationChange,
   onLoadBadge,
@@ -263,7 +266,7 @@ export default function ReviewPanel({
   addToast,
 }) {
   const [savedReview] = useState(loadSavedReview);
-  const [pgn, setPgn] = useState(savedReview?.pgn || '');
+  const [pgn, setPgn] = useState(initialPgn || savedReview?.pgn || '');
   const [reviews, setReviews] = useState(savedReview?.reviews || null);
   const [summary, setSummary] = useState(savedReview?.summary || null);
   const [openingName, setOpeningName] = useState(savedReview?.openingName || null);
@@ -670,6 +673,13 @@ export default function ReviewPanel({
     onPlayersChange,
     addToast,
   ]);
+
+  useEffect(() => {
+    if (!initialPgn) return;
+    setPgn(initialPgn);
+    executeReview(initialPgn, initialPgnPlayerColor || null);
+    onInitialPgnConsumed?.();
+  }, [initialPgn, initialPgnPlayerColor, executeReview, onInitialPgnConsumed]);
 
   const handleReviewClick = () => {
     if (!pgn.trim()) {
