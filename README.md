@@ -4,7 +4,7 @@
 
 Engine-backed move analysis, natural-language commentary, and a responsive Play-vs-AI board built for both desktop and mobile.
 
-![CheckMate.ai AI Chess Game Review Coach](assets/banner.jpg)
+![CheckMate.ai AI Chess Game Review Coach](/frontend/src/assets/banner.jpeg)
 
 ![React + Vite](https://img.shields.io/badge/Frontend-React%20%2B%20Vite-61DAFB?logo=react&logoColor=white)
 ![Flask + Gunicorn](https://img.shields.io/badge/Backend-Flask%20%2B%20Gunicorn-000000?logo=flask&logoColor=white)
