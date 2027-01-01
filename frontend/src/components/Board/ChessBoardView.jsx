@@ -2,6 +2,7 @@ import { useState, useMemo, useCallback, useEffect } from 'react';
 import { Chessboard } from 'react-chessboard';
 import { Chess } from 'chess.js';
 import { MOVE_QUALITY, normalizeMoveQuality } from '../../utils/constants';
+import MoveQualityBadge from './MoveQualityBadge';
 
 const PIECE_TYPES = ['P', 'N', 'B', 'R', 'Q', 'K'];
 const CBURNETT_PIECES = Object.fromEntries(
@@ -24,73 +25,6 @@ const CBURNETT_PIECES = Object.fromEntries(
     ),
   ])),
 );
-
-function MoveBadgeIcon({ quality }) {
-  switch (normalizeMoveQuality(quality)) {
-    case MOVE_QUALITY.BRILLIANT:
-      return (
-        <span className="w-5 h-5 rounded-full bg-[#1baca6] text-white font-black text-[10px] flex items-center justify-center shadow-lg border border-white/40 animate-bounce">
-          !!
-        </span>
-      );
-    case MOVE_QUALITY.GREAT:
-      return (
-        <span className="w-5 h-5 rounded-full bg-[#5c8bb0] text-white font-black text-[11px] flex items-center justify-center shadow-lg border border-white/40">
-          !
-        </span>
-      );
-    case MOVE_QUALITY.BEST:
-      return (
-        <span className="w-5 h-5 rounded-full bg-[#4ade80] text-white font-bold text-[10px] flex items-center justify-center shadow-lg border border-white/40">
-          ★
-        </span>
-      );
-    case MOVE_QUALITY.EXCELLENT:
-      return (
-        <span className="w-5 h-5 rounded-full bg-[#86efac] text-white font-bold text-[11px] flex items-center justify-center shadow-lg border border-white/40">
-          ✓
-        </span>
-      );
-    case MOVE_QUALITY.GOOD:
-      return (
-        <span className="w-5 h-5 rounded-full bg-[#65a30d] text-slate-950 font-bold text-[11px] flex items-center justify-center shadow-lg border border-black/30">
-          ✓
-        </span>
-      );
-    case MOVE_QUALITY.BOOK:
-      return (
-        <span className="w-5 h-5 rounded-full bg-[#a88865] text-white text-[10px] flex items-center justify-center shadow-lg border border-white/40">
-          ·
-        </span>
-      );
-    case MOVE_QUALITY.INACCURACY:
-      return (
-        <span className="w-5 h-5 rounded-full bg-[#f7c631] text-slate-950 font-black text-[10px] flex items-center justify-center shadow-lg border border-black/30">
-          ?!
-        </span>
-      );
-    case MOVE_QUALITY.MISTAKE:
-      return (
-        <span className="w-5 h-5 rounded-full bg-[#e68a2e] text-white font-black text-[11px] flex items-center justify-center shadow-lg border border-white/40">
-          ?
-        </span>
-      );
-    case MOVE_QUALITY.MISS:
-      return (
-        <span className="w-5 h-5 rounded-full bg-[#ff7769] text-white font-bold text-[10px] flex items-center justify-center shadow-lg border border-white/40">
-          ✖
-        </span>
-      );
-    case MOVE_QUALITY.BLUNDER:
-      return (
-        <span className="w-5 h-5 rounded-full bg-[#ca3431] text-white font-black text-[10px] flex items-center justify-center shadow-lg border border-white/40">
-          ??
-        </span>
-      );
-    default:
-      return null;
-  }
-}
 
 function getSquareCoordinates(square, boardOrientation) {
   if (!square || square.length < 2) return null;
@@ -372,7 +306,7 @@ export default function ChessBoardView({
           }}
           className="flex items-start justify-end p-0.5"
         >
-          <MoveBadgeIcon quality={moveBadge.quality} />
+          <MoveQualityBadge quality={moveBadge.quality} />
         </div>
       )}
     </div>

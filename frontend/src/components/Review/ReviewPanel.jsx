@@ -1,7 +1,11 @@
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Chess } from 'chess.js';
-import { MOVE_QUALITY, QUALITY_COLORS } from '../../utils/constants';
+import {
+  MOVE_QUALITY,
+  QUALITY_COLORS,
+  normalizeMoveQuality,
+} from '../../utils/constants';
 import {
   ArrowLeft,
   Rocket,
@@ -116,7 +120,14 @@ function getGameMetadata(pgn, playerColor, gameDetails, summary, activeUsername)
   const color = matchedUsernameColor
     || gameDetailsColor
     || (playerColor === 'black' ? 'black' : playerColor === 'white' ? 'white' : 'white');
-  const result = headers.Result || '*';
+  let result = headers.Result || '*';
+  if (result === '*') {
+    if (chess.isCheckmate()) {
+      result = chess.turn() === 'w' ? '0-1' : '1-0';
+    } else if (chess.isDraw()) {
+      result = '1/2-1/2';
+    }
+  }
   const declaredOutcome = gameDetails?.user_outcome
     || (result === '1/2-1/2' ? 'draw' : null);
   const winnerColor = result === '1-0'
@@ -135,7 +146,15 @@ function getGameMetadata(pgn, playerColor, gameDetails, summary, activeUsername)
     : result === '1/2-1/2' || userOutcome === 'draw'
       ? 'Draw'
       : 'Game Complete';
-  const rawReason = gameDetails?.reason_text || headers.Termination || '';
+  const rawReason = gameDetails?.reason_text
+    || headers.Termination
+    || (chess.isCheckmate()
+      ? 'checkmate'
+      : chess.isStalemate()
+        ? 'stalemate'
+        : result === '1/2-1/2'
+          ? 'draw'
+          : '');
   const reasonLower = rawReason.toLowerCase();
   let reason = '';
   if (reasonLower.includes('checkmate')) reason = 'by Checkmate';
@@ -147,15 +166,50 @@ function getGameMetadata(pgn, playerColor, gameDetails, summary, activeUsername)
   else if (rawReason && reasonLower !== 'normal') {
     reason = `by ${rawReason.replace(/^(won|lost|drawn?)\s+(by|on)\s+/i, '')}`;
   }
+  if (!reason && chess.isCheckmate()) reason = 'by Checkmate';
+  else if (!reason && chess.isStalemate()) reason = 'by Stalemate';
+  else if (!reason && result === '1/2-1/2') reason = 'Draw';
 
-  const ratingText = color === 'white'
-    ? whiteElo || whiteMatchRating
-    : blackElo || blackMatchRating;
-  const rawRatingChange = color === 'white'
-    ? headers.WhiteRatingDiff || headers.WhiteRatingChange || gameDetails?.white_rating_change
-    : headers.BlackRatingDiff || headers.BlackRatingChange || gameDetails?.black_rating_change;
-  const parsedRating = Number(ratingText);
+  const matchRating = color === 'white' ? whiteMatchRating : blackMatchRating;
+  const pgnRating = color === 'white' ? whiteElo : blackElo;
+  const rawRatingChangeCandidates = color === 'white'
+    ? [
+      headers.WhiteRatingDiff,
+      headers.WhiteRatingChange,
+      gameDetails?.ratingDiff,
+      gameDetails?.rating_diff,
+      gameDetails?.white_rating_change,
+    ]
+    : [
+      headers.BlackRatingDiff,
+      headers.BlackRatingChange,
+      gameDetails?.ratingDiff,
+      gameDetails?.rating_diff,
+      gameDetails?.black_rating_change,
+    ];
+  const rawRatingChange = rawRatingChangeCandidates.find((value) => (
+    value !== undefined
+    && value !== null
+    && value !== ''
+    && Number.isFinite(Number(value))
+  ));
+  const ratedHeader = String(headers.Rated || '').trim().toLowerCase();
+  const rated = typeof gameDetails?.rated === 'boolean'
+    ? gameDetails.rated
+    : ratedHeader
+      ? ratedHeader === 'true' || ratedHeader === '1'
+      : rawRatingChange !== undefined;
   const parsedRatingChange = Number(rawRatingChange);
+  const parsedMatchRating = Number(matchRating);
+  const parsedPgnRating = Number(pgnRating);
+  const ratingValue = matchRating !== undefined
+    && matchRating !== null
+    && matchRating !== ''
+    && Number.isFinite(parsedMatchRating)
+    ? parsedMatchRating
+    : Number.isFinite(parsedPgnRating)
+      ? parsedPgnRating + (Number.isFinite(parsedRatingChange) ? parsedRatingChange : 0)
+      : null;
   const getPlayerRating = (headerRating, metadataRating) => {
     const rating = headerRating || metadataRating;
     return rating !== undefined && rating !== null && rating !== ''
@@ -176,13 +230,83 @@ function getGameMetadata(pgn, playerColor, gameDetails, summary, activeUsername)
     resultLabel,
     reason,
     userOutcome,
-    rating: ratingText !== undefined && ratingText !== null && ratingText !== ''
-      && Number.isFinite(parsedRating) ? parsedRating : null,
+    rating: ratingValue,
     ratingChange: rawRatingChange !== undefined && rawRatingChange !== null && rawRatingChange !== ''
       && Number.isFinite(parsedRatingChange) ? parsedRatingChange : null,
+    ratingDiff: rawRatingChange !== undefined && rawRatingChange !== null && rawRatingChange !== ''
+      && Number.isFinite(parsedRatingChange) ? parsedRatingChange : null,
+    rated,
+    timeClass: gameDetails?.time_class
+      || gameDetails?.timeClass
+      || headers.TimeClass
+      || getTimeClassFromControl(headers.TimeControl || gameDetails?.time_control || gameDetails?.timeControl),
+    timeControl: gameDetails?.time_control || gameDetails?.timeControl || headers.TimeControl || null,
     playerColor: color,
     players,
   };
+}
+
+function getTimeClassFromControl(timeControl) {
+  const control = String(timeControl || '').trim();
+  if (!control) return null;
+  if (control.includes('/')) return 'daily';
+
+  const match = control.match(/^(\d+)(?:\+(\d+))?$/);
+  if (!match) return null;
+  const estimatedSeconds = Number(match[1]) + 40 * Number(match[2] || 0);
+  if (estimatedSeconds < 180) return 'bullet';
+  if (estimatedSeconds < 600) return 'blitz';
+  return 'rapid';
+}
+
+function attachRatingDifferences(games) {
+  const enrichedGames = games.map((game) => ({ ...game }));
+  const gamesByTimeClass = new Map();
+
+  enrichedGames.forEach((game, index) => {
+    const timeClass = String(
+      game.time_class
+      || game.timeClass
+      || getTimeClassFromControl(game.time_control || game.timeControl)
+      || '',
+    ).toLowerCase();
+    if (!timeClass) return;
+    const indices = gamesByTimeClass.get(timeClass) || [];
+    indices.push(index);
+    gamesByTimeClass.set(timeClass, indices);
+  });
+
+  gamesByTimeClass.forEach((indices) => {
+    indices.sort((leftIndex, rightIndex) => (
+      Number(enrichedGames[leftIndex].end_time ?? enrichedGames[leftIndex].endTime ?? 0)
+      - Number(enrichedGames[rightIndex].end_time ?? enrichedGames[rightIndex].endTime ?? 0)
+    ));
+
+    let previousRating = null;
+    indices.forEach((index) => {
+      const game = enrichedGames[index];
+      if (game.rated === false) return;
+      const ratingValue = game.user_is_white
+        ? game.white_rating ?? game.white?.rating
+        : game.black_rating ?? game.black?.rating;
+      const currentRating = ratingValue === '' || ratingValue == null
+        ? NaN
+        : Number(ratingValue);
+      if (!Number.isFinite(currentRating)) return;
+
+      const existingRatingDiff = game.ratingDiff ?? game.rating_diff;
+      const ratingDiff = previousRating === null
+        ? existingRatingDiff
+        : Math.round(currentRating - previousRating);
+      if (ratingDiff !== undefined && ratingDiff !== null && Number.isFinite(Number(ratingDiff))) {
+        game.ratingDiff = Number(ratingDiff);
+        game.rating_diff = Number(ratingDiff);
+      }
+      previousRating = currentRating;
+    });
+  });
+
+  return enrichedGames;
 }
 
 // Extracted component for game list items — allows hooks (useState/useEffect) per item
@@ -282,6 +406,7 @@ export default function ReviewPanel({
       : null
   );
   const [showResultPopup, setShowResultPopup] = useState(Boolean(savedReview?.showResultPopup));
+  const resultPopupShownRef = useRef(Boolean(savedReview?.showResultPopup));
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState(null);
   const [progress, setProgress] = useState({ current: 0, total: 0, stage: 'cache' });
@@ -308,6 +433,7 @@ export default function ReviewPanel({
     return game.history({ verbose: true }).map((move) => ({
       from_square: move.from,
       to_square: move.to,
+      color: move.color,
     }));
   }, [pgn]);
 
@@ -538,7 +664,7 @@ export default function ReviewPanel({
     setIsFetchingGames(true);
     try {
       const data = await fetchUserGames(user.trim());
-      setRecentGames(data.games || []);
+      setRecentGames(attachRatingDifferences(data.games || []));
       setCurrentPage(1);
     } catch (err) {
       addToast?.(`Chess.com games: ${err.message}`, 'error');
@@ -552,6 +678,35 @@ export default function ReviewPanel({
       loadUserGames(chesscomUser);
     }
   }, [chesscomUser, loadUserGames]);
+
+  useEffect(() => {
+    if (!pgn || !reviews?.length || !recentGames.length) return;
+    const selectedGame = recentGames.find((game) => (
+      String(game.pgn || '').trim() === pgn.trim()
+    ));
+    if (!selectedGame) return;
+
+    const selectedPlayerColor = typeof selectedGame.user_is_white === 'boolean'
+      ? selectedGame.user_is_white ? 'white' : 'black'
+      : null;
+    const fetchedMetadata = getGameMetadata(
+      pgn,
+      selectedPlayerColor,
+      selectedGame,
+      summary,
+      chesscomUser,
+    );
+    setGameMetadata((current) => ({
+      ...fetchedMetadata,
+      ...current,
+      rating: fetchedMetadata.rating ?? current?.rating ?? null,
+      ratingChange: fetchedMetadata.ratingChange ?? current?.ratingChange ?? null,
+      ratingDiff: fetchedMetadata.ratingDiff ?? current?.ratingDiff ?? null,
+      rated: fetchedMetadata.rated ?? current?.rated ?? null,
+      timeClass: fetchedMetadata.timeClass || current?.timeClass || null,
+      timeControl: fetchedMetadata.timeControl || current?.timeControl || null,
+    }));
+  }, [pgn, reviews, recentGames, summary, chesscomUser]);
 
   const handleLinkAccount = async (e) => {
     e?.preventDefault();
@@ -593,6 +748,7 @@ export default function ReviewPanel({
     setEvaluationGraph(null);
     setSelectedMoveIndex(null);
     setShowResultPopup(false);
+    resultPopupShownRef.current = false;
     setProgress({ current: 0, total: 0, stage: 'cache' });
     onEvaluationChange?.(null);
 
@@ -637,12 +793,15 @@ export default function ReviewPanel({
       setGameMetadata(metadata);
       setViewMode('overview'); // Open Game Overview
 
-      onOrientationChange?.(color);
+      onOrientationChange?.(userColor);
       onPlayersChange?.(metadata.players);
 
       if (data.reviews?.length > 0) {
         setSelectedMoveIndex(0);
-        setShowResultPopup(data.reviews.length === 1);
+        if (data.reviews.length === 1) {
+          resultPopupShownRef.current = true;
+          setShowResultPopup(true);
+        }
         onLoadFen?.(data.reviews[0].fen);
         onLoadBadge?.({ square: data.reviews[0].to_square, quality: data.reviews[0].quality });
       }
@@ -699,7 +858,12 @@ export default function ReviewPanel({
 
   const handleMoveSelect = useCallback((index) => {
     setSelectedMoveIndex(index);
-    setShowResultPopup(index === reviews?.length - 1);
+    if (index === reviews?.length - 1 && !resultPopupShownRef.current) {
+      resultPopupShownRef.current = true;
+      setShowResultPopup(true);
+    } else if (index !== reviews?.length - 1) {
+      setShowResultPopup(false);
+    }
     if (reviews?.[index]) {
       onLoadFen?.(reviews[index].fen);
       onLoadBadge?.({
@@ -739,6 +903,38 @@ export default function ReviewPanel({
   }, [reviews, selectedMoveIndex, viewMode, handleMoveSelect]);
 
   const selectedMove = reviews && selectedMoveIndex !== null ? reviews[selectedMoveIndex] : null;
+  const resultMoveStats = useMemo(() => {
+    if (!reviews?.length) return [];
+    const priority = [
+      MOVE_QUALITY.BRILLIANT,
+      MOVE_QUALITY.BEST,
+      MOVE_QUALITY.EXCELLENT,
+      MOVE_QUALITY.BLUNDER,
+      MOVE_QUALITY.MISTAKE,
+      MOVE_QUALITY.MISS,
+      MOVE_QUALITY.BOOK,
+    ];
+    const userColor = gameMetadata?.playerColor === 'black' ? 'b' : 'w';
+    const userMoves = reviews.filter((move, index) => {
+      const moveColor = pgnMoveSquares[index]?.color
+        || move.color
+        || (/^\d+\.\.\./.test(move.num || '') ? 'b' : 'w');
+      return !gameMetadata?.playerColor || moveColor === userColor;
+    });
+    const counts = userMoves.reduce((accumulator, move) => {
+      const quality = normalizeMoveQuality(move.quality);
+      if (quality) accumulator[quality] = (accumulator[quality] || 0) + 1;
+      return accumulator;
+    }, {});
+    return priority
+      .filter((quality) => counts[quality] > 0)
+      .slice(0, 3)
+      .map((label) => ({
+        label,
+        count: counts[label],
+        color: QUALITY_COLORS[label],
+      }));
+  }, [reviews, gameMetadata?.playerColor, pgnMoveSquares]);
   useEffect(() => {
     const isBlackMove = selectedMove?.num?.match(/^\d+\.\.\./);
     onSelectedMoveChange?.(
@@ -756,6 +952,7 @@ export default function ReviewPanel({
     graphAbortController.current?.abort();
     graphAbortController.current = null;
     localStorage.removeItem(REVIEW_STORAGE_KEY);
+    setPgn('');
     setReviews(null);
     setSummary(null);
     setOpeningName(null);
@@ -764,6 +961,7 @@ export default function ReviewPanel({
     setEvaluationGraph(null);
     setSelectedMoveIndex(null);
     setShowResultPopup(false);
+    resultPopupShownRef.current = false;
     setError(null);
     setViewMode('overview');
     setShowMobileOverview(false);
@@ -1387,22 +1585,25 @@ export default function ReviewPanel({
           </section>
         </div>
       )}
-      {showResultPopup && viewMode === 'moves' && (
-        <div className="hidden md:block">
-          <GameResultModal
-            metadata={gameMetadata}
-            onClose={() => setShowResultPopup(false)}
-            onReviewAgain={() => {
-              setViewMode('moves');
-              handleMoveSelect(0);
-              setShowResultPopup(false);
-            }}
-            onBackToOverview={() => {
-              setShowResultPopup(false);
-              setViewMode('overview');
-            }}
-          />
-        </div>
+      {showResultPopup && (
+        <GameResultModal
+          metadata={gameMetadata}
+          pgn={pgn}
+          ratingDiff={gameMetadata?.ratingDiff ?? gameMetadata?.ratingChange}
+          moveStats={resultMoveStats}
+          onClose={() => setShowResultPopup(false)}
+          onReplay={() => {
+            setViewMode('moves');
+            handleMoveSelect(0);
+            setShowResultPopup(false);
+          }}
+          onAnalyzeAnother={handleAnalyzeAnotherGame}
+          onViewOverview={() => {
+            setShowResultPopup(false);
+            setViewMode('overview');
+            setShowMobileOverview(true);
+          }}
+        />
       )}
     </>
   );

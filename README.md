@@ -8,7 +8,7 @@ Engine-backed move analysis, natural-language commentary, and a responsive Play-
 
 ![React + Vite](https://img.shields.io/badge/Frontend-React%20%2B%20Vite-61DAFB?logo=react&logoColor=white)
 ![Flask + Gunicorn](https://img.shields.io/badge/Backend-Flask%20%2B%20Gunicorn-000000?logo=flask&logoColor=white)
-![Version v1.1.0](https://img.shields.io/badge/Version-v1.1.0-00A29C)
+![Version v1.1.2](https://img.shields.io/badge/Version-v1.1.0-00A29C)
 ![Live Demo](https://img.shields.io/badge/Demo-chess.vercel.app-00758D)
 
 [Get started](#get-started) · [What's included](#whats-included) · [Live Demo](https://chess.vercel.app) · [Contributing](#contributing)

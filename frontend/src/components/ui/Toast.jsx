@@ -57,7 +57,7 @@ export function useToast() {
   }, []);
 
   const ToastContainer = () => (
-    <div className="fixed left-3 right-3 top-3 z-50 flex flex-col items-end gap-2 sm:left-auto sm:right-4 sm:top-4">
+    <div className="fixed left-3 right-3 top-16 z-50 flex flex-col items-end gap-2 sm:left-auto sm:right-4 sm:top-16">
       <AnimatePresence mode="popLayout">
         {toasts.map((toast) => (
           <ToastItem

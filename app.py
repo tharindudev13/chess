@@ -542,11 +542,19 @@ def fetch_user_games():
             if len(raw_games) >= 50:
                 break
 
-        # Slice the latest 50 games for local pagination
-        recent_games = raw_games[:50]
+        # Process the latest 50 games chronologically so rating changes can be
+        # compared with the previous rated game in each time class.
+        def game_end_time(game):
+            try:
+                return int(game.get('end_time') or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        recent_games = sorted(raw_games[:50], key=game_end_time)
 
         parsed_games = []
         target_user = username.lower()
+        previous_rating_by_time_class = {}
 
         for g in recent_games:
             white_data = g.get('white', {})
@@ -563,10 +571,25 @@ def fetch_user_games():
             pgn = g.get('pgn', '')
             url = g.get('url', '')
             game_id = url.split('/')[-1] if url else str(hash(pgn))
-            time_class = g.get('time_class', 'blitz').capitalize()
+            raw_time_class = g.get('time_class')
+            time_class = raw_time_class if raw_time_class else None
             time_control = g.get('time_control', '')
 
             user_is_white = (white_user.lower() == target_user)
+            rating_diff = None
+            time_class_key = str(raw_time_class or '').strip().lower()
+            if g.get('rated') is True and time_class_key:
+                try:
+                    current_user_rating = float(white_rating if user_is_white else black_rating)
+                except (TypeError, ValueError):
+                    current_user_rating = None
+
+                if current_user_rating is not None:
+                    previous_rating = previous_rating_by_time_class.get(time_class_key)
+                    if previous_rating is not None:
+                        rating_diff = int(current_user_rating - previous_rating)
+                    previous_rating_by_time_class[time_class_key] = current_user_rating
+
             user_res_code = white_res if user_is_white else black_res
             opp_res_code = black_res if user_is_white else white_res
             opp_user = black_user if user_is_white else white_user
@@ -623,6 +646,7 @@ def fetch_user_games():
                 'id': game_id,
                 'label': label,
                 'pgn': pgn,
+                'end_time': g.get('end_time'),
                 'white': white_user,
                 'white_rating': white_rating,
                 'black': black_user,
@@ -633,9 +657,11 @@ def fetch_user_games():
                 'reason_text': reason_text,        # e.g. "Won by Checkmate", "Lost by Resignation"
                 'time_class': time_class,          # e.g. "Rapid", "Blitz"
                 'time_control': time_control,
+                'rated': g.get('rated') if isinstance(g.get('rated'), bool) else None,
+                'rating_diff': rating_diff,
             })
 
-        return jsonify({'games': parsed_games})
+        return jsonify({'games': list(reversed(parsed_games))})
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return jsonify({'error': f'Chess.com user "{username}" not found.'}), 404

@@ -31,12 +31,13 @@ export default function BoardPanel({
       {isReview && mobileCoach && (
         <div className="mobile-review-coach md:hidden">{mobileCoach}</div>
       )}
-      <div className={isReview ? 'hidden md:block' : ''}>
+      <div className={isReview ? 'px-1 md:px-0' : ''}>
         <PlayerBadge
           color={topPlayerColor}
           name={topPlayer.name}
           rating={topPlayer.rating}
           isActive={!isReview && turn === topPlayerColor && !isOver}
+          isReview={isReview}
         />
       </div>
       <div className={`flex min-w-0 flex-col items-stretch ${
@@ -65,12 +66,13 @@ export default function BoardPanel({
           <EvalBar evaluation={evaluation} boardOrientation={boardOrientation} layout="horizontal" />
         </div>
       </div>
-      <div className={isReview ? 'hidden md:block' : ''}>
+      <div className={isReview ? 'px-1 md:px-0' : ''}>
         <PlayerBadge
           color={bottomPlayerColor}
           name={bottomPlayer.name}
           rating={bottomPlayer.rating}
           isActive={!isReview && turn === bottomPlayerColor && !isOver}
+          isReview={isReview}
         />
       </div>
       {isReview && mobileTimeline && (

@@ -1,7 +1,9 @@
-export default function PlayerBadge({ color, name, rating, isActive }) {
+export default function PlayerBadge({ color, name, rating, isActive, isReview = false }) {
   return (
     <div className={`flex items-center gap-3 px-3 py-2 rounded-lg transition-all duration-200 ${
-      isActive ? 'bg-bg-surface/60 border border-border-glass' : 'opacity-60'
+      isActive || isReview
+        ? 'bg-bg-surface/60 border border-border-glass'
+        : 'opacity-60'
     }`}>
       <div className={`w-4 h-4 rounded-sm ${
         color === 'w' ? 'bg-white' : 'bg-[#1a1a1a] border border-white/20'

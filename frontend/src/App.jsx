@@ -10,7 +10,7 @@ import ReviewPanel from './components/Review/ReviewPanel';
 import CoachCommentary from './components/Review/CoachCommentary';
 import { useChessGame } from './hooks/useChessGame';
 import { useToast } from './components/ui/Toast';
-import { getEngineSuggestion } from './api';
+import { evaluateFen } from './utils/stockfishAnalyzer';
 
 const TAB_VARIANTS = {
   enter: { opacity: 0, y: 12 },
@@ -38,6 +38,7 @@ export default function App() {
   const [selectedReviewMove, setSelectedReviewMove] = useState(null);
   const [mobileTimeline, setMobileTimeline] = useState(null);
   const [gameOverReason, setGameOverReason] = useState(null);
+  const [timeoutColor, setTimeoutColor] = useState(null);
   const [reviewPgn, setReviewPgn] = useState(null);
   const [linkedUsername, setLinkedUsername] = useState(localStorage.getItem('chesscom_username') || '');
   const { addToast, ToastContainer } = useToast();
@@ -90,19 +91,33 @@ export default function App() {
 
   // Automatically update Stockfish position evaluation whenever the board FEN changes (debounced 150ms)
   useEffect(() => {
-    if (activeTab === 'review' || gameOverReason || isGameOver()) return undefined;
+    const matchUsesLocalEngine = activeTab === 'arena'
+      && isMatchActive
+      && matchMode === 'bot';
+    if (activeTab === 'review' || matchUsesLocalEngine || gameOverReason || isGameOver()) {
+      return undefined;
+    }
     let isMounted = true;
     const controller = new AbortController();
     setEvaluationFen(null);
     const timer = setTimeout(() => {
-      getEngineSuggestion({ fen, signal: controller.signal })
-        .then((data) => {
-          if (isMounted && data.evaluation) {
-            setEvaluation(data.evaluation);
+      evaluateFen(fen, 12, controller.signal)
+        .then((result) => {
+          if (isMounted) {
+            setEvaluation({
+              evalCp: result.evalCp,
+              normalizedEval: result.evalCp / 100,
+              mateIn: result.mateIn,
+              type: result.mateIn === null ? 'cp' : 'mate',
+            });
             setEvaluationFen(fen);
           }
         })
-        .catch(() => {});
+        .catch((error) => {
+          if (isMounted && error.name !== 'AbortError') {
+            addToast(`Local Stockfish evaluation failed: ${error.message}`, 'error');
+          }
+        });
     }, 150);
 
     return () => {
@@ -110,7 +125,12 @@ export default function App() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [fen, activeTab, gameOverReason, isGameOver]);
+  }, [fen, activeTab, isMatchActive, matchMode, gameOverReason, isGameOver, addToast]);
+
+  const handleLocalEvaluationChange = useCallback((nextEvaluation, evaluatedFen) => {
+    setEvaluation(nextEvaluation);
+    setEvaluationFen(evaluatedFen);
+  }, []);
 
   // Handle piece drop on board
   const handlePieceDrop = useCallback(
@@ -146,13 +166,15 @@ export default function App() {
     setHintSquares(null);
     setMoveBadge(null);
     setGameOverReason(null);
+    setTimeoutColor(null);
     setPlayerColor('white');
     setBoardOrientation('white');
   }, [reset]);
 
   // Handle clock timeout
-  const handleTimeout = useCallback(() => {
+  const handleTimeout = useCallback((color) => {
     setGameOverReason('timeout');
+    setTimeoutColor(color);
   }, []);
 
   const handleGameEnd = useCallback((reason) => {
@@ -295,9 +317,11 @@ export default function App() {
                     onGameModeChange={setMatchMode}
                     onPlayerColorChange={setPlayerColor}
                     onBoardOrientationChange={setBoardOrientation}
+                    onLocalEvaluationChange={handleLocalEvaluationChange}
                     playerColor={playerColor}
                     moveCount={history.length}
                     gameOverReason={gameOverReason}
+                    timeoutColor={timeoutColor}
                     addToast={addToast}
                   />
                 </motion.div>
