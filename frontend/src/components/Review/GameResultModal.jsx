@@ -21,7 +21,7 @@ export default function GameResultModal({ metadata, onClose, onReviewAgain, onBa
         role="dialog"
         aria-modal="true"
         aria-labelledby="game-result-title"
-        className="w-full max-w-sm rounded-xl border border-[#3a3a3a] bg-[#1e1e1e] p-5 text-[#f3f4f6]"
+        className="w-full max-w-sm rounded-xl border border-[#3a3a3a] bg-[#1e1e1e] p-4 text-[#f3f4f6] sm:p-5"
       >
         <div className="flex items-start justify-between">
           <div>
@@ -52,7 +52,7 @@ export default function GameResultModal({ metadata, onClose, onReviewAgain, onBa
             </strong>
           </p>
         )}
-        <div className="mt-5 grid grid-cols-2 gap-2">
+        <div className="mt-5 grid grid-cols-1 gap-2 sm:grid-cols-2">
           <button
             type="button"
             onClick={onReviewAgain}

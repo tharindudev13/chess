@@ -87,7 +87,7 @@ def handle_unexpected_exception(error):
 # SQLITE REVIEW CACHE — Persistent local storage for reviewed games
 # =====================================================================
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'chess_reviews.db')
-REVIEW_CACHE_VERSION = 13
+REVIEW_CACHE_VERSION = 14
 MOVE_QUALITY = {
     'BOOK': 'Book',
     'BRILLIANT': 'Brilliant',
@@ -657,8 +657,28 @@ def review_game():
         pgn_text = f'[Event "Review"]\n[Result "*"]\n\n{pgn_text}'
 
     pgn_hash = hashlib.sha256(pgn_text.encode('utf-8')).hexdigest()
+    requested_color = str(
+        data.get('user_color') or data.get('player_color') or ''
+    ).strip().casefold()
+    if requested_color not in ('white', 'black'):
+        requested_color = ''
+    requested_user = str(data.get('username') or '').strip().casefold()
+    if requested_user:
+        game = chess.pgn.read_game(io.StringIO(pgn_text))
+        if game:
+            white_player = game.headers.get('White', '').strip().casefold()
+            black_player = game.headers.get('Black', '').strip().casefold()
+            if requested_user == black_player:
+                requested_color = 'black'
+            elif requested_user == white_player:
+                requested_color = 'white'
+
     cached = get_cached_review(pgn_hash)
-    if cached and cached.get('cache_version') == REVIEW_CACHE_VERSION:
+    if (
+        cached
+        and cached.get('cache_version') == REVIEW_CACHE_VERSION
+        and (not requested_color or cached.get('player_color') == requested_color)
+    ):
         cached['cached'] = True
         return jsonify(cached)
     return jsonify({'cached': False})
@@ -800,12 +820,22 @@ def _post_json(url, payload, headers=None, timeout=90):
         return json.loads(response.read().decode('utf-8'))
 
 
-def _coaching_system_prompt():
+def _user_perspective_instruction(user_color):
+    normalized_color = user_color if user_color in ('white', 'black') else 'white'
+    other_color = 'black' if normalized_color == 'white' else 'white'
+    return (
+        f"The user is playing as {normalized_color}. Refer to {normalized_color}'s "
+        f"moves as 'your' moves and refer to {other_color}'s moves as 'your opponent's' moves."
+    )
+
+
+def _coaching_system_prompt(user_color='white'):
     return (
         'You are a friendly, concise chess coach. Explain the tactical or positional '
         'consequence of the move using the supplied facts. Do not repeat the move or '
         'quality label, do not add a heading, and do not end with a "Play X instead" '
-        'sign-off. Return one clear explanation of 6-14 words only.'
+        f'sign-off. {_user_perspective_instruction(user_color)} '
+        'Return one clear explanation of 6-14 words only.'
     )
 
 
@@ -828,12 +858,12 @@ def _log_ollama_exception(error, details):
         app.logger.exception('Coaching error details:')
 
 
-def generate_provider_comment(provider, item):
+def generate_provider_comment(provider, item, user_color='white'):
     """Request one concise move explanation from the configured server-side provider."""
-    system_prompt = _coaching_system_prompt()
+    system_prompt = _coaching_system_prompt(user_color)
     user_message = (
-        f"Move: {item['san']} | Quality: {item['quality']} | "
-        f"Facts: {item['tacticalNote']}"
+        f"User side: {user_color} | Mover: {item['mover']} | Move: {item['san']} | "
+        f"Quality: {item['quality']} | Facts: {item['tacticalNote']}"
     )
     try:
         if provider == 'ollama':
@@ -942,12 +972,14 @@ def generate_provider_comment(provider, item):
     return content.strip() if isinstance(content, str) else ''
 
 
-def _cloud_coaching_system_prompt():
+def _cloud_coaching_system_prompt(user_color='white'):
     return (
         'You are a concise, friendly chess coach. Turn each move’s facts into natural '
         '8–15 word coaching commentary. Never echo raw semicolon-separated facts or '
-        '"No immediate tactical event"; explain them as fluent prose. Do not repeat '
-        'the move or quality label. Return only a JSON array with one object per input, '
+        '"No immediate tactical event"; explain them as fluent prose. '
+        f'{_user_perspective_instruction(user_color)} '
+        'Each move includes its mover color; use it to apply that perspective accurately. '
+        'Do not repeat the move or quality label. Return only a JSON array with one object per input, '
         'preserving its integer id and using exactly the keys id and comment. '
         'Examples:\n'
         'Input: {"id": 0, "move": "16. Bxc6+", "quality": "Best", '
@@ -978,19 +1010,23 @@ def _is_humanized_comment(comment, item):
     )
 
 
-def generate_cloud_batch_comments(provider, items):
+def generate_cloud_batch_comments(provider, items, user_color='white'):
     """Generate and validate one JSON commentary batch with a cloud provider."""
     move_payload = [
         {
             'id': item['ply'],
             'move': item['moveLabel'],
+            'mover': item['mover'],
             'quality': item['quality'],
             'facts': item['tacticalNote'],
         }
         for item in items
     ]
-    system_prompt = _cloud_coaching_system_prompt()
-    user_message = json.dumps(move_payload, ensure_ascii=False)
+    system_prompt = _cloud_coaching_system_prompt(user_color)
+    user_message = (
+        f'User side: {user_color}. Refer to that side as "you". Moves: '
+        f'{json.dumps(move_payload, ensure_ascii=False)}'
+    )
 
     try:
         if provider == 'groq':
@@ -1137,15 +1173,43 @@ def generate_coaching():
     if not pgn_text.startswith('['):
         pgn_text = f'[Event "Review"]\n[Result "*"]\n\n{pgn_text}'
 
-    pgn_hash = hashlib.sha256(pgn_text.encode('utf-8')).hexdigest()
-    cached = get_cached_review(pgn_hash)
-    if cached and cached.get('cache_version') == REVIEW_CACHE_VERSION:
-        cached['cached'] = True
-        return jsonify(cached)
+    requested_user_color = data.get('user_color')
+    if requested_user_color is not None:
+        if (
+            not isinstance(requested_user_color, str)
+            or requested_user_color.strip().casefold() not in ('white', 'black')
+        ):
+            return jsonify({'error': 'User color must be "white" or "black".'}), 400
+        requested_user_color = requested_user_color.strip().casefold()
 
+    pgn_hash = hashlib.sha256(pgn_text.encode('utf-8')).hexdigest()
     game = chess.pgn.read_game(io.StringIO(pgn_text))
     if game is None:
         return jsonify({'error': 'Invalid PGN format.'}), 400
+
+    legacy_player_color = str(data.get('player_color') or '').strip().casefold()
+    req_user = str(data.get('username') or '').strip().casefold()
+    white_player = game.headers.get('White', 'White')
+    black_player = game.headers.get('Black', 'Black')
+    target_color = requested_user_color or (
+        legacy_player_color if legacy_player_color in ('white', 'black') else ''
+    )
+    if target_color not in ('white', 'black') and req_user:
+        if req_user == black_player.strip().casefold():
+            target_color = 'black'
+        elif req_user == white_player.strip().casefold():
+            target_color = 'white'
+    if target_color not in ('white', 'black'):
+        target_color = 'white'
+
+    cached = get_cached_review(pgn_hash)
+    if (
+        cached
+        and cached.get('cache_version') == REVIEW_CACHE_VERSION
+        and cached.get('player_color') == target_color
+    ):
+        cached['cached'] = True
+        return jsonify(cached)
 
     moves = data.get('moves')
     if not isinstance(moves, list):
@@ -1159,18 +1223,6 @@ def generate_coaching():
     if moves and not consume_coaching_rate_limit(request.remote_addr):
         return jsonify({'error': 'Coaching request limit reached. Try again later.'}), 429
 
-    req_color = str(data.get('player_color') or '').lower()
-    req_user = str(data.get('username') or '').lower()
-    white_player = game.headers.get('White', 'White')
-    black_player = game.headers.get('Black', 'Black')
-    target_color = req_color
-    if target_color not in ('white', 'black') and req_user:
-        if req_user in black_player.lower():
-            target_color = 'black'
-        elif req_user in white_player.lower():
-            target_color = 'white'
-    if target_color not in ('white', 'black'):
-        target_color = 'white'
     opening_name = data.get('openingName')
     if not isinstance(opening_name, str) or not opening_name.strip():
         opening_name = None
@@ -1301,7 +1353,7 @@ def generate_coaching():
                 remaining = []
                 for item in unresolved:
                     try:
-                        raw_comment = generate_provider_comment(provider, item)
+                        raw_comment = generate_provider_comment(provider, item, target_color)
                         comment = clean_commentary(raw_comment, item['san'])
                         if not _is_humanized_comment(comment, item):
                             raise CoachingProviderError('The provider returned unusable commentary.')
@@ -1318,7 +1370,11 @@ def generate_coaching():
                 continue
 
             try:
-                batch_comments = generate_cloud_batch_comments(provider, unresolved)
+                batch_comments = generate_cloud_batch_comments(
+                    provider,
+                    unresolved,
+                    target_color,
+                )
             except CoachingProviderError:
                 for item in unresolved:
                     app.logger.warning(

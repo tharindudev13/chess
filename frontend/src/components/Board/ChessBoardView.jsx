@@ -1,6 +1,29 @@
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useEffect } from 'react';
 import { Chessboard } from 'react-chessboard';
+import { Chess } from 'chess.js';
 import { MOVE_QUALITY, normalizeMoveQuality } from '../../utils/constants';
+
+const PIECE_TYPES = ['P', 'N', 'B', 'R', 'Q', 'K'];
+const CBURNETT_PIECES = Object.fromEntries(
+  ['w', 'b'].flatMap((color) => PIECE_TYPES.map((piece) => [
+    `${color}${piece}`,
+    () => (
+      <img
+        src={`/pieces/cburnett/${color}${piece}.svg`}
+        alt=""
+        draggable="false"
+        style={{
+          width: '92%',
+          height: '92%',
+          filter: 'drop-shadow(0 2px 3px rgba(0,0,0,0.32))',
+          userSelect: 'none',
+          pointerEvents: 'none',
+          objectFit: 'contain',
+        }}
+      />
+    ),
+  ])),
+);
 
 function MoveBadgeIcon({ quality }) {
   switch (normalizeMoveQuality(quality)) {
@@ -99,6 +122,11 @@ export default function ChessBoardView({
   const [selectedSquare, setSelectedSquare] = useState(null);
   const [legalTargets, setLegalTargets] = useState([]);
 
+  useEffect(() => {
+    setSelectedSquare(null);
+    setLegalTargets([]);
+  }, [fen, allowMoves]);
+
   // Calculate badge coordinates on top-right of target square
   const badgeCoords = useMemo(() => {
     if (!moveBadge) return null;
@@ -130,11 +158,58 @@ export default function ChessBoardView({
     const to = getCenter(match[2]);
     if (!from || !to) return null;
 
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const length = Math.hypot(dx, dy);
+    if (length === 0) return null;
+    const ux = dx / length;
+    const uy = dy / length;
+    const px = -uy;
+    const py = ux;
+    const tailOffset = 17;
+    const tipOffset = 16;
+    const headLength = 30;
+    const headHalfWidth = 19;
+    const shaftHalfWidth = 7;
+    const start = { x: from.x + ux * tailOffset, y: from.y + uy * tailOffset };
+    const tip = { x: to.x - ux * tipOffset, y: to.y - uy * tipOffset };
+    const headBase = { x: tip.x - ux * headLength, y: tip.y - uy * headLength };
+    const arrowPoints = [
+      `${start.x + px * shaftHalfWidth},${start.y + py * shaftHalfWidth}`,
+      `${headBase.x + px * shaftHalfWidth},${headBase.y + py * shaftHalfWidth}`,
+      `${headBase.x + px * headHalfWidth},${headBase.y + py * headHalfWidth}`,
+      `${tip.x},${tip.y}`,
+      `${headBase.x - px * headHalfWidth},${headBase.y - py * headHalfWidth}`,
+      `${headBase.x - px * shaftHalfWidth},${headBase.y - py * shaftHalfWidth}`,
+      `${start.x - px * shaftHalfWidth},${start.y - py * shaftHalfWidth}`,
+    ].join(' ');
+
     return {
-      from,
-      to,
+      points: arrowPoints,
+      color: moveBadge.arrowType === 'alternative'
+        ? '#38BDF8'
+        : [MOVE_QUALITY.MISTAKE, MOVE_QUALITY.BLUNDER, MOVE_QUALITY.MISS]
+          .includes(normalizeMoveQuality(moveBadge.quality))
+          ? '#EF4444'
+          : normalizeMoveQuality(moveBadge.quality) === MOVE_QUALITY.INACCURACY
+            ? '#F59E0B'
+            : '#22C55E',
     };
   }, [moveBadge, boardOrientation]);
+
+  const checkedKingSquare = useMemo(() => {
+    const game = new Chess(fen);
+    if (!game.isCheck()) return null;
+    const rows = game.board();
+    const rowIndex = rows.findIndex((row) => row.some(
+      (piece) => piece?.type === 'k' && piece.color === game.turn(),
+    ));
+    if (rowIndex < 0) return null;
+    const colIndex = rows[rowIndex].findIndex(
+      (piece) => piece?.type === 'k' && piece.color === game.turn(),
+    );
+    return `${'abcdefgh'[colIndex]}${8 - rowIndex}`;
+  }, [fen]);
 
   // Handle square click (for click-to-move)
   const onSquareClick = useCallback(({ square }) => {
@@ -151,7 +226,7 @@ export default function ChessBoardView({
       }
     }
 
-    const moves = getLegalMoves(square);
+    const moves = getLegalMoves(square) || [];
     if (moves.length > 0) {
       setSelectedSquare(square);
       setLegalTargets(moves);
@@ -175,52 +250,53 @@ export default function ChessBoardView({
   // Build custom square styles
   const squareStyles = useMemo(() => {
     const styles = {};
+    const legalMovesByTarget = new Map(legalTargets.map((move) => [move.to, move]));
+    const squares = new Set([
+      selectedSquare,
+      ...legalMovesByTarget.keys(),
+      lastMove?.from,
+      lastMove?.to,
+      hintSquares?.from,
+      hintSquares?.to,
+      checkedKingSquare,
+    ].filter(Boolean));
 
-    if (selectedSquare) {
-      styles[selectedSquare] = {
-        background: 'rgba(186, 202, 68, 0.55)',
-      };
-    }
+    squares.forEach((square) => {
+      const legalMove = legalMovesByTarget.get(square);
+      const isSelected = square === selectedSquare;
+      const isHint = square === hintSquares?.from || square === hintSquares?.to;
+      const isLastMove = square === lastMove?.from || square === lastMove?.to;
+      const backgroundLayers = [];
 
-    legalTargets.forEach((move) => {
-      const isCapture = move.captured;
-      styles[move.to] = {
-        background: isCapture
-          ? 'rgba(0, 0, 0, 0.28)'
-          : 'rgba(0, 0, 0, 0.14)',
-      };
+      if (legalMove) {
+        backgroundLayers.push(legalMove.captured
+          ? 'radial-gradient(circle, transparent 62%, rgba(0, 0, 0, 0.28) 64%, rgba(0, 0, 0, 0.28) 76%, transparent 78%)'
+          : 'radial-gradient(circle, rgba(0, 0, 0, 0.28) 22%, transparent 24%)');
+      }
+
+      if (square === checkedKingSquare) {
+        backgroundLayers.push('radial-gradient(circle, rgba(239,68,68,0.85) 0%, rgba(239,68,68,0.35) 55%, transparent 80%)');
+      }
+
+      const squareStyle = {};
+      if (isSelected) {
+        squareStyle.backgroundColor = 'rgba(250, 204, 21, 0.45)';
+      } else if (isHint) {
+        squareStyle.backgroundColor = 'rgba(0, 188, 212, 0.35)';
+        squareStyle.boxShadow = 'inset 0 0 14px rgba(0, 188, 212, 0.5)';
+      } else if (isLastMove) {
+        squareStyle.backgroundColor = 'rgba(250, 204, 21, 0.34)';
+      }
+
+      if (backgroundLayers.length) {
+        squareStyle.backgroundImage = backgroundLayers.join(', ');
+      }
+
+      styles[square] = squareStyle;
     });
 
-    if (lastMove) {
-      styles[lastMove.from] = {
-        ...styles[lastMove.from],
-        background: 'rgba(247, 247, 105, 0.4)',
-      };
-      styles[lastMove.to] = {
-        ...styles[lastMove.to],
-        background: 'rgba(247, 247, 105, 0.4)',
-      };
-    }
-
-    if (hintSquares) {
-      if (hintSquares.from) {
-        styles[hintSquares.from] = {
-          ...styles[hintSquares.from],
-          background: 'rgba(0, 188, 212, 0.35)',
-          boxShadow: 'inset 0 0 14px rgba(0, 188, 212, 0.5)',
-        };
-      }
-      if (hintSquares.to) {
-        styles[hintSquares.to] = {
-          ...styles[hintSquares.to],
-          background: 'rgba(0, 188, 212, 0.35)',
-          boxShadow: 'inset 0 0 14px rgba(0, 188, 212, 0.5)',
-        };
-      }
-    }
-
     return styles;
-  }, [selectedSquare, legalTargets, lastMove, hintSquares]);
+  }, [selectedSquare, legalTargets, lastMove, hintSquares, checkedKingSquare]);
 
   const canDragPiece = useCallback(({ piece }) => {
     if (!allowMoves) return false;
@@ -229,22 +305,29 @@ export default function ChessBoardView({
   }, [allowMoves, turn]);
 
   return (
-    <div className="relative w-full aspect-square">
+    <div className="chessboard-frame relative w-full aspect-square">
       <Chessboard
         options={{
           id: 'main-board',
           position: fen,
-          boardOrientation: boardOrientation,
-          squareStyles: squareStyles,
+          boardOrientation,
+          squareStyles,
+          pieces: CBURNETT_PIECES,
           boardStyle: {
-            borderRadius: '8px',
-            boxShadow: '0 8px 32px rgba(0,0,0,0.5)',
+            borderRadius: '10px',
+            overflow: 'hidden',
           },
-          darkSquareStyle: { backgroundColor: '#779952' },
-          lightSquareStyle: { backgroundColor: '#edeed1' },
+          darkSquareStyle: { backgroundColor: '#8CA2AD' },
+          lightSquareStyle: { backgroundColor: '#DEE3E6' },
+          darkSquareNotationStyle: { color: '#f0f4f5', opacity: 0.68 },
+          lightSquareNotationStyle: { color: '#475569', opacity: 0.65 },
+          alphaNotationStyle: { fontSize: '11px', fontWeight: 600, opacity: 0.72 },
+          numericNotationStyle: { fontSize: '11px', fontWeight: 600, opacity: 0.72 },
           allowDragging: allowMoves,
           showAnimations,
           animationDurationInMs: 280,
+          arrows: [],
+          allowDrawingArrows: false,
           onPieceDrop: ({ sourceSquare, targetSquare }) =>
             handlePieceDrop({ sourceSquare, targetSquare }),
           onSquareClick: ({ square }) => onSquareClick({ square }),
@@ -261,26 +344,15 @@ export default function ChessBoardView({
           preserveAspectRatio="none"
         >
           <defs>
-            <marker
-              id="best-move-arrow-head"
-              markerWidth="24"
-              markerHeight="24"
-              refX="21"
-              refY="12"
-              orient="auto"
-              markerUnits="userSpaceOnUse"
-              viewBox="0 0 24 24"
-            >
-              <path d="M 0 0 L 24 12 L 0 24 z" fill="rgba(245, 158, 11, 0.9)" />
-            </marker>
+            <filter id="best-move-arrow-shadow" x="-30%" y="-30%" width="160%" height="160%">
+              <feDropShadow dx="0" dy="2" stdDeviation="3" floodColor="#0f172a" floodOpacity="0.5" />
+            </filter>
           </defs>
-          <path
-            d={`M ${bestMoveArrow.from.x} ${bestMoveArrow.from.y} L ${bestMoveArrow.to.x} ${bestMoveArrow.to.y}`}
-            fill="none"
-            stroke="rgba(245, 158, 11, 0.9)"
-            strokeWidth="12"
-            strokeLinecap="round"
-            markerEnd="url(#best-move-arrow-head)"
+          <polygon
+            points={bestMoveArrow.points}
+            fill={bestMoveArrow.color}
+            opacity="0.82"
+            filter="url(#best-move-arrow-shadow)"
           />
         </svg>
       )}

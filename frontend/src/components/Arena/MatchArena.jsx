@@ -14,6 +14,7 @@ export default function MatchArena({
   onMakeMove,
   onReset,
   onTimeout,
+  onGameActiveChange,
   addToast,
 }) {
   const [gameMode, setGameMode] = useState('bot'); // 'bot' | 'local'
@@ -64,15 +65,17 @@ export default function MatchArena({
     setTimeControl(time);
     setGameMode(mode);
     setIsSetup(false);
+    onGameActiveChange?.(true);
     onReset();
-  }, [onReset]);
+  }, [onReset, onGameActiveChange]);
 
   const handleReset = useCallback(() => {
     setIsSetup(true);
     setIsEngineThinking(false);
     hasTriggeredRef.current = false;
+    onGameActiveChange?.(false);
     onReset();
-  }, [onReset]);
+  }, [onReset, onGameActiveChange]);
 
   return (
     <WindowFrame

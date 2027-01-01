@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { MOVE_QUALITY, QUALITY_COLORS, normalizeMoveQuality } from '../../utils/constants';
+import MoveLabel from './MoveLabel';
 
 const EMPHASIZED_QUALITIES = new Set([
   MOVE_QUALITY.BRILLIANT,
@@ -51,7 +52,9 @@ function MoveCell({ entry, side, isSelected, onSelect }) {
             style={{ backgroundColor: textColor }}
           />
         )}
-        <span>{entry.move.num.replace(/^\d+\.(\.\.)?\s*/, '')}</span>
+        <MoveLabel
+          san={entry.move.num.replace(/^\d+\.(\.\.)?\s*/, '')}
+        />
         <span className="sr-only">{side} move</span>
       </button>
     </td>
@@ -60,10 +63,11 @@ function MoveCell({ entry, side, isSelected, onSelect }) {
 
 export default function MoveTimeline({ reviews, selectedIndex, onSelectMove, fillAvailableHeight = false }) {
   const scrollContainerRef = useRef(null);
+  const mobileScrollContainerRef = useRef(null);
 
   useEffect(() => {
     const container = scrollContainerRef.current;
-    if (!container) return;
+    if (!container || !container.clientWidth) return;
 
     if (selectedIndex === 0) {
       container.scrollTop = 0;
@@ -89,6 +93,28 @@ export default function MoveTimeline({ reviews, selectedIndex, onSelectMove, fil
     }
   }, [selectedIndex, reviews]);
 
+  useEffect(() => {
+    const container = mobileScrollContainerRef.current;
+    if (!container || !container.clientWidth) return;
+
+    if (selectedIndex === 0) {
+      container.scrollTo({ left: 0, behavior: 'smooth' });
+      return;
+    }
+
+    const selectedMove = container.querySelector(`[data-move-index="${selectedIndex}"]`);
+    const selectedCard = selectedMove?.closest('[data-timeline-card]');
+    if (!selectedCard) return;
+
+    const containerBounds = container.getBoundingClientRect();
+    const cardBounds = selectedCard.getBoundingClientRect();
+    const targetLeft = container.scrollLeft
+      + cardBounds.left
+      - containerBounds.left
+      - ((container.clientWidth - cardBounds.width) / 2);
+    container.scrollTo({ left: Math.max(0, targetLeft), behavior: 'smooth' });
+  }, [selectedIndex, reviews]);
+
   if (!reviews || reviews.length === 0) return null;
   const rows = buildMoveRows(reviews);
 
@@ -99,7 +125,7 @@ export default function MoveTimeline({ reviews, selectedIndex, onSelectMove, fil
       </h3>
       <div
         ref={scrollContainerRef}
-        className={`overflow-y-auto rounded-lg border border-[#2e2e2e] bg-[#1b1b1b] ${
+        className={`hidden overflow-y-auto rounded-lg border border-[#2e2e2e] bg-[#1b1b1b] md:block ${
         fillAvailableHeight ? 'min-h-0 flex-1' : 'max-h-[280px]'
         }`}
       >
@@ -136,6 +162,67 @@ export default function MoveTimeline({ reviews, selectedIndex, onSelectMove, fil
             ))}
           </tbody>
         </table>
+      </div>
+      <div
+        ref={mobileScrollContainerRef}
+        className="mobile-move-strip flex snap-x snap-mandatory gap-2 overflow-x-auto rounded-lg border border-[#2e2e2e] bg-[#1b1b1b] p-2 md:hidden"
+        aria-label="Move timeline"
+      >
+        {rows.map((row) => (
+          <div
+            key={row.number}
+            data-timeline-card
+            className="w-[31vw] min-w-[105px] max-w-[140px] flex-shrink-0 snap-center rounded-md border border-white/[0.06] bg-[#222222] p-2"
+          >
+            <div className="mb-1 border-b border-white/[0.06] pb-1 text-[10px] font-mono text-text-muted">
+              {row.number}.
+            </div>
+            {[
+              ['White', row.white],
+              ['Black', row.black],
+            ].map(([side, entry]) => {
+              if (!entry) {
+                return (
+                  <div key={side} className="h-8 px-1 text-xs text-text-dim">
+                    —
+                  </div>
+                );
+              }
+
+              const quality = normalizeMoveQuality(entry.move.quality);
+              const isEmphasized = EMPHASIZED_QUALITIES.has(quality);
+              return (
+                <button
+                  key={side}
+                  type="button"
+                  data-move-index={entry.index}
+                  aria-label={`${entry.move.num}, ${entry.move.quality}`}
+                  aria-pressed={entry.index === selectedIndex}
+                  onClick={() => onSelectMove(entry.index)}
+                  className={`flex h-8 w-full items-center gap-1.5 rounded px-1 text-left text-xs ${
+                    entry.index === selectedIndex ? 'bg-white/10' : 'hover:bg-white/[0.05]'
+                  }`}
+                  style={{ color: isEmphasized ? QUALITY_COLORS[quality] : '#e5e7eb' }}
+                >
+                  <span className="w-3 flex-shrink-0 text-[9px] text-text-dim">
+                    {side === 'White' ? 'W' : 'B'}
+                  </span>
+                  {isEmphasized && (
+                    <span
+                      aria-hidden="true"
+                      className="h-1.5 w-1.5 flex-shrink-0 rounded-full"
+                      style={{ backgroundColor: QUALITY_COLORS[quality] }}
+                    />
+                  )}
+                  <MoveLabel
+                    san={entry.move.num.replace(/^\d+\.(\.\.)?\s*/, '')}
+                    className="min-w-0"
+                  />
+                </button>
+              );
+            })}
+          </div>
+        ))}
       </div>
     </section>
   );

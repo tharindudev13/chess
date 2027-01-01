@@ -30,7 +30,7 @@ function ToastItem({ id, message, type = 'error', onDismiss }) {
       animate={{ opacity: 1, x: 0, scale: 1 }}
       exit={{ opacity: 0, x: 60, scale: 0.9 }}
       transition={{ duration: 0.25, ease: 'easeOut' }}
-      className={`flex items-start gap-2.5 px-4 py-3 rounded-xl ${colors.bg} border ${colors.border} shadow-lg shadow-black/20 max-w-sm`}
+      className={`flex max-w-full items-start gap-2.5 rounded-xl border px-4 py-3 shadow-lg shadow-black/20 sm:max-w-sm ${colors.bg} ${colors.border}`}
     >
       <Icon size={16} className={`${colors.text} mt-0.5 flex-shrink-0`} />
       <span className="text-sm text-text-primary flex-1">{message}</span>
@@ -57,7 +57,7 @@ export function useToast() {
   }, []);
 
   const ToastContainer = () => (
-    <div className="fixed top-4 right-4 z-50 flex flex-col gap-2">
+    <div className="fixed left-3 right-3 top-3 z-50 flex flex-col items-end gap-2 sm:left-auto sm:right-4 sm:top-4">
       <AnimatePresence mode="popLayout">
         {toasts.map((toast) => (
           <ToastItem

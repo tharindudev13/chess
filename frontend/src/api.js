@@ -65,8 +65,8 @@ export function reviewGame(pgn, playerColor = null, username = null) {
 }
 
 /** Attach AI coaching to a client-evaluated game and persist the finished review. */
-export function generateCoaching(pgn, moves) {
-  return post('/generate_coaching', { pgn, moves });
+export function generateCoaching(pgn, moves, userColor = 'white') {
+  return post('/generate_coaching', { pgn, moves, user_color: userColor });
 }
 
 /** Fetch recent games from Chess.com for a given username */

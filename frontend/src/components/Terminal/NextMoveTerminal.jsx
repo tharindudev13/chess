@@ -81,7 +81,11 @@ export default function NextMoveTerminal({ fen: externalFen, onLoadFen, onOrient
 
       addLines([
         { type: 'success', text: `> Executed opponent move: ${moveStr}` },
-        { type: 'success', text: `> Calculated best counter-move: ${data.san_move}` },
+        {
+          type: 'success',
+          text: '> Calculated best counter-move:',
+          moveSan: data.san_move,
+        },
         { type: 'info', text: `> UCI notation: ${data.uci_move}` },
         { type: 'info', text: `> Position evaluation: ${evalText}` },
         { type: 'highlight', text: `> ✓ ${data.from_square} → ${data.to_square}  [applied to board]` },
@@ -126,7 +130,12 @@ export default function NextMoveTerminal({ fen: externalFen, onLoadFen, onOrient
 
       addLines([
         { type: 'success', text: `> Position evaluation: ${evalText}` },
-        { type: 'success', text: `> Optimal move found: ${data.san_move} (${data.uci_move})` },
+        {
+          type: 'success',
+          text: '> Optimal move found:',
+          moveSan: data.san_move,
+        },
+        { type: 'info', text: `> UCI notation: ${data.uci_move}` },
         { type: 'highlight', text: `> ✓ ${data.from_square} → ${data.to_square}  [highlighted on board]` },
         { type: 'divider', text: '─'.repeat(50) },
       ]);
@@ -165,7 +174,11 @@ export default function NextMoveTerminal({ fen: externalFen, onLoadFen, onOrient
       addLines([
         { type: 'success', text: `> Evaluation: ${evalText}` },
         { type: 'info', text: `> Assessment: ${advantage}` },
-        { type: 'info', text: `> Best continuation: ${data.san_move}` },
+        {
+          type: 'info',
+          text: '> Best continuation:',
+          moveSan: data.san_move,
+        },
         { type: 'divider', text: '─'.repeat(50) },
       ]);
     } catch (err) {
@@ -301,7 +314,13 @@ export default function NextMoveTerminal({ fen: externalFen, onLoadFen, onOrient
           onClick={() => inputRef.current?.focus()}
         >
           {lines.map((line, i) => (
-            <TerminalLine key={line.id || i} type={line.type} text={line.text} index={i} />
+            <TerminalLine
+              key={line.id || i}
+              type={line.type}
+              text={line.text}
+              index={i}
+              moveSan={line.moveSan}
+            />
           ))}
 
           {isProcessing && (

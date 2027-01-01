@@ -5,6 +5,7 @@ import {
   QUALITY_COLORS,
   normalizeMoveQuality,
 } from '../../utils/constants';
+import MoveLabel from './MoveLabel';
 
 export default function CoachCommentary({ move }) {
   if (!move) return null;
@@ -36,8 +37,8 @@ export default function CoachCommentary({ move }) {
             >
               {quality}
             </span>
-            <span className="truncate text-base font-semibold text-[#f3f4f6]">
-              {move.num}
+            <span className="min-w-0 truncate text-base font-semibold text-[#f3f4f6]">
+              <MoveLabel san={move.num} />
             </span>
           </div>
 

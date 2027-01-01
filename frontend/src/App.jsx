@@ -3,13 +3,11 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { ArrowLeft } from 'lucide-react';
 import Workspace from './components/Layout/Workspace';
 import NavTabs from './components/Layout/NavTabs';
-import ChessBoardView from './components/Board/ChessBoardView';
-import EvalBar from './components/Board/EvalBar';
-import StatusBadge from './components/Board/StatusBadge';
-import PlayerBadge from './components/Board/PlayerBadge';
+import BoardPanel from './components/Board/BoardPanel';
 import MatchArena from './components/Arena/MatchArena';
 import NextMoveTerminal from './components/Terminal/NextMoveTerminal';
 import ReviewPanel from './components/Review/ReviewPanel';
+import CoachCommentary from './components/Review/CoachCommentary';
 import { useChessGame } from './hooks/useChessGame';
 import { useToast } from './components/ui/Toast';
 import { getEngineSuggestion } from './api';
@@ -32,7 +30,10 @@ export default function App() {
   const [moveBadge, setMoveBadge] = useState(null);
   const [boardOrientation, setBoardOrientation] = useState('white');
   const [reviewPlayers, setReviewPlayers] = useState({ white: null, black: null });
-  const [timeoutColor, setTimeoutColor] = useState(null);
+  const [isMatchActive, setIsMatchActive] = useState(false);
+  const [reviewBoardVisible, setReviewBoardVisible] = useState(false);
+  const [selectedReviewMove, setSelectedReviewMove] = useState(null);
+  const [mobileTimeline, setMobileTimeline] = useState(null);
   const [gameOverReason, setGameOverReason] = useState(null);
   const [linkedUsername, setLinkedUsername] = useState(localStorage.getItem('chesscom_username') || '');
   const { addToast, ToastContainer } = useToast();
@@ -72,6 +73,8 @@ export default function App() {
   const handleTabChange = useCallback((tab) => {
     setHintSquares(null);
     setMoveBadge(null);
+    setMobileTimeline(null);
+    setSelectedReviewMove(null);
     if (tab === 'review') setEvaluation(null);
     setActiveTab(tab);
   }, []);
@@ -128,13 +131,11 @@ export default function App() {
     setEvaluation(null);
     setHintSquares(null);
     setMoveBadge(null);
-    setTimeoutColor(null);
     setGameOverReason(null);
   }, [reset]);
 
   // Handle clock timeout
-  const handleTimeout = useCallback((loserColor) => {
-    setTimeoutColor(loserColor);
+  const handleTimeout = useCallback(() => {
     setGameOverReason('timeout');
   }, []);
 
@@ -148,8 +149,6 @@ export default function App() {
     loadFen(newFen);
   }, [loadFen]);
 
-  // Derive current status
-  const currentStatus = gameOverReason === 'timeout' ? 'timeout' : gameStatus();
   const currentTurn = turn();
   const isOver = isGameOver() || gameOverReason === 'timeout';
   const getPlayerDisplay = (color) => {
@@ -166,11 +165,16 @@ export default function App() {
   const bottomPlayerColor = boardOrientation === 'black' ? 'b' : 'w';
   const topPlayer = getPlayerDisplay(topPlayerColor);
   const bottomPlayer = getPlayerDisplay(bottomPlayerColor);
+  const boardVisible = activeTab === 'review'
+    ? reviewBoardVisible
+    : activeTab === 'terminal' || (activeTab === 'arena' && isMatchActive);
 
   return (
     <>
       <ToastContainer />
       <Workspace
+        boardVisible={boardVisible}
+        isReview={activeTab === 'review'}
         headerAction={activeTab === 'review' && (
           <button
             type="button"
@@ -181,50 +185,35 @@ export default function App() {
             Back
           </button>
         )}
-        leftColumn={
-          <>
-            {/* Status Badge */}
-            {/* <StatusBadge
-              status={currentStatus}
-              turn={currentTurn}
-              timeoutColor={timeoutColor}
-              showTurn={activeTab !== 'review'}
-            /> */}
-
-            <div className="flex flex-col gap-1.5">
-              <PlayerBadge
-                color={topPlayerColor}
-                name={topPlayer.name}
-                rating={topPlayer.rating}
-                isActive={activeTab !== 'review' && currentTurn === topPlayerColor && !isOver}
-              />
-              {/* Board + Eval Bar */}
-              <div className="flex items-stretch gap-3">
-                <EvalBar evaluation={evaluation} boardOrientation={boardOrientation} />
-                <div className="min-w-0 flex-1">
-                  <ChessBoardView
-                    fen={fen}
-                    onPieceDrop={handlePieceDrop}
-                    boardOrientation={boardOrientation}
-                    getLegalMoves={getLegalMoves}
-                    hintSquares={hintSquares}
-                    lastMove={lastMove}
-                    moveBadge={activeTab === 'review' ? moveBadge : null}
-                    allowMoves={!isOver}
-                    showAnimations
-                    turn={currentTurn}
-                  />
-                </div>
-              </div>
-              <PlayerBadge
-                color={bottomPlayerColor}
-                name={bottomPlayer.name}
-                rating={bottomPlayer.rating}
-                isActive={activeTab !== 'review' && currentTurn === bottomPlayerColor && !isOver}
-              />
-            </div>
-          </>
-        }
+        leftColumn={boardVisible && (
+          <BoardPanel
+            fen={fen}
+            evaluation={evaluation}
+            onPieceDrop={handlePieceDrop}
+            boardOrientation={boardOrientation}
+            getLegalMoves={getLegalMoves}
+            hintSquares={hintSquares}
+            lastMove={activeTab === 'review'
+              ? moveBadge?.from_square && moveBadge?.to_square
+                ? { from: moveBadge.from_square, to: moveBadge.to_square }
+                : null
+              : lastMove}
+            moveBadge={moveBadge}
+            allowMoves={!isOver}
+            showAnimations
+            turn={currentTurn}
+            topPlayer={topPlayer}
+            topPlayerColor={topPlayerColor}
+            bottomPlayer={bottomPlayer}
+            bottomPlayerColor={bottomPlayerColor}
+            isReview={activeTab === 'review'}
+            isOver={isOver}
+            mobileCoach={selectedReviewMove
+              ? <CoachCommentary move={selectedReviewMove} />
+              : null}
+            mobileTimeline={mobileTimeline}
+          />
+        )}
         rightColumn={
           <>
             {/* Tab Navigation */}
@@ -255,6 +244,7 @@ export default function App() {
                     onMakeMove={handleEngineMove}
                     onReset={handleReset}
                     onTimeout={handleTimeout}
+                    onGameActiveChange={setIsMatchActive}
                     addToast={addToast}
                   />
                 </motion.div>
@@ -289,12 +279,17 @@ export default function App() {
                   transition={{ duration: 0.25, ease: 'easeOut' }}
                 >
                   <ReviewPanel
+                    onBack={() => handleTabChange('arena')}
                     onLoadFen={handleLoadFen}
                     onEvaluationChange={setEvaluation}
                     onLoadBadge={setMoveBadge}
                     onOrientationChange={setBoardOrientation}
                     onPlayersChange={setReviewPlayers}
                     onUsernameChange={setLinkedUsername}
+                    onBoardVisibilityChange={setReviewBoardVisible}
+                    onSelectedMoveChange={setSelectedReviewMove}
+                    onMobileTimelineChange={setMobileTimeline}
+                    boardOrientation={boardOrientation}
                     addToast={addToast}
                   />
                 </motion.div>

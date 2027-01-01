@@ -11,7 +11,7 @@ export default function NavTabs({ activeTab, onTabChange, showNextMove = true })
   const visibleTabs = TABS.filter((tab) => tab.id !== 'terminal' || showNextMove);
 
   return (
-    <div className="flex items-center gap-1 p-1 rounded-xl bg-bg-elevated/80 border border-border-glass">
+    <div className="flex w-full min-w-0 items-center gap-1 rounded-xl border border-border-glass bg-bg-elevated/80 p-1">
       {visibleTabs.map((tab) => {
         const Icon = tab.icon;
         const isActive = activeTab === tab.id;
@@ -19,8 +19,10 @@ export default function NavTabs({ activeTab, onTabChange, showNextMove = true })
         return (
           <button
             key={tab.id}
+            aria-label={tab.label}
+            title={tab.label}
             onClick={() => onTabChange(tab.id)}
-            className={`relative flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium transition-colors duration-200 flex-1 justify-center ${
+            className={`relative flex min-w-0 flex-1 items-center justify-center gap-2 rounded-lg px-2 py-2.5 text-sm font-medium transition-colors duration-200 sm:px-4 ${
               isActive
                 ? 'text-text-primary'
                 : 'text-text-muted hover:text-text-primary'

@@ -1,8 +1,9 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Chess } from 'chess.js';
 import { MOVE_QUALITY, QUALITY_COLORS } from '../../utils/constants';
 import {
+  ArrowLeft,
   Rocket,
   FileText,
   AlertCircle,
@@ -12,14 +13,17 @@ import {
   ChevronRight,
   SkipBack,
   SkipForward,
+  RotateCcw,
   Volume2,
   VolumeX,
   BarChart2,
   Sparkles,
+  X,
 } from 'lucide-react';
 import WindowFrame from '../Layout/WindowFrame';
 import MoveTimeline from './MoveTimeline';
 import CoachCommentary from './CoachCommentary';
+import ChessTip from './ChessTip';
 import EvaluationGraph from './EvaluationGraph';
 import GameResultModal from './GameResultModal';
 import SkeletonLoader from '../ui/SkeletonLoader';
@@ -71,7 +75,7 @@ const QUALITY_CATEGORIES = [
   { key: MOVE_QUALITY.BLUNDER, label: 'Blunder' },
 ];
 
-function getGameMetadata(pgn, playerColor, gameDetails, summary) {
+function getGameMetadata(pgn, playerColor, gameDetails, summary, activeUsername) {
   const chess = new Chess();
   chess.loadPgn(pgn);
   const headers = chess.header();
@@ -80,7 +84,38 @@ function getGameMetadata(pgn, playerColor, gameDetails, summary) {
   const blackElo = getPgnElo('BlackElo') || headers.BlackElo;
   const whiteMatchRating = gameDetails?.white?.rating ?? gameDetails?.white_rating;
   const blackMatchRating = gameDetails?.black?.rating ?? gameDetails?.black_rating;
-  const color = playerColor === 'black' || gameDetails?.user_is_white === false ? 'black' : 'white';
+  const getPlayerName = (headerName, matchPlayer, summaryName, fallback) => (
+    headerName
+    || (typeof matchPlayer === 'string' ? matchPlayer : matchPlayer?.username || matchPlayer?.name)
+    || summaryName
+    || fallback
+  );
+  const whitePlayerName = getPlayerName(
+    headers.White,
+    gameDetails?.white,
+    summary?.white_player,
+    'White',
+  );
+  const blackPlayerName = getPlayerName(
+    headers.Black,
+    gameDetails?.black,
+    summary?.black_player,
+    'Black',
+  );
+  const normalizedUsername = String(activeUsername || '').trim().toLocaleLowerCase();
+  const matchedUsernameColor = normalizedUsername
+    && normalizedUsername === String(whitePlayerName).trim().toLocaleLowerCase()
+    ? 'white'
+    : normalizedUsername
+      && normalizedUsername === String(blackPlayerName).trim().toLocaleLowerCase()
+      ? 'black'
+      : null;
+  const gameDetailsColor = typeof gameDetails?.user_is_white === 'boolean'
+    ? gameDetails.user_is_white ? 'white' : 'black'
+    : null;
+  const color = matchedUsernameColor
+    || gameDetailsColor
+    || (playerColor === 'black' ? 'black' : playerColor === 'white' ? 'white' : 'white');
   const result = headers.Result || '*';
   const declaredOutcome = gameDetails?.user_outcome
     || (result === '1/2-1/2' ? 'draw' : null);
@@ -126,19 +161,13 @@ function getGameMetadata(pgn, playerColor, gameDetails, summary) {
     return rating !== undefined && rating !== null && rating !== ''
       && Number.isFinite(Number(rating)) ? rating : null;
   };
-  const getPlayerName = (headerName, matchPlayer, summaryName, fallback) => (
-    headerName
-    || (typeof matchPlayer === 'string' ? matchPlayer : matchPlayer?.username || matchPlayer?.name)
-    || summaryName
-    || fallback
-  );
   const players = {
     white: {
-      name: getPlayerName(headers.White, gameDetails?.white, summary?.white_player, 'White'),
+      name: whitePlayerName,
       rating: getPlayerRating(whiteElo, whiteMatchRating),
     },
     black: {
-      name: getPlayerName(headers.Black, gameDetails?.black, summary?.black_player, 'Black'),
+      name: blackPlayerName,
       rating: getPlayerRating(blackElo, blackMatchRating),
     },
   };
@@ -173,7 +202,7 @@ function GameListItem({ g, cachedHashes, onSelect }) {
   return (
     <div
       onClick={() => onSelect(g)}
-      className={`group flex items-center justify-between p-2.5 rounded-xl bg-bg-surface/80 hover:bg-accent-cyan/10 border cursor-pointer transition-all duration-200 ${isReviewed ? 'border-accent-green/30 bg-accent-green/5' : 'border-border-glass hover:border-accent-cyan/30'}`}
+      className={`group flex min-w-0 items-center justify-between gap-2 rounded-xl border bg-bg-surface/80 p-2.5 transition-all duration-200 hover:bg-accent-cyan/10 ${isReviewed ? 'border-accent-green/30 bg-accent-green/5' : 'border-border-glass hover:border-accent-cyan/30'}`}
     >
       <div className="flex flex-col gap-1 min-w-0 pr-2">
         <div className="flex items-center gap-2">
@@ -189,19 +218,19 @@ function GameListItem({ g, cachedHashes, onSelect }) {
             </span>
           )}
         </div>
-        <div className="flex items-center gap-3 text-xs text-text-primary truncate">
-          <span className={`flex items-center gap-1.5 truncate ${g.user_is_white ? 'font-bold text-white' : 'text-text-muted'}`}>
+        <div className="flex min-w-0 items-center gap-2 text-xs text-text-primary sm:gap-3">
+          <span className={`flex min-w-0 items-center gap-1.5 truncate ${g.user_is_white ? 'font-bold text-white' : 'text-text-muted'}`}>
             <span className="w-2.5 h-2.5 rounded-sm bg-white border border-white/40 flex-shrink-0" />
             {g.white} <span className="text-[10px] text-text-dim">({g.white_rating})</span>
           </span>
           <span className="text-text-dim">vs</span>
-          <span className={`flex items-center gap-1.5 truncate ${!g.user_is_white ? 'font-bold text-white' : 'text-text-muted'}`}>
+          <span className={`flex min-w-0 items-center gap-1.5 truncate ${!g.user_is_white ? 'font-bold text-white' : 'text-text-muted'}`}>
             <span className="w-2.5 h-2.5 rounded-sm bg-[#3a3a3a] border border-white/20 flex-shrink-0" />
             {g.black} <span className="text-[10px] text-text-dim">({g.black_rating})</span>
           </span>
         </div>
       </div>
-      <div className="flex items-center gap-2 flex-shrink-0">
+      <div className="flex flex-shrink-0 items-center gap-1 sm:gap-2">
         {g.user_outcome === 'win' && (
           <span className="w-6 h-6 rounded-md flex items-center justify-center bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 font-mono font-bold text-sm shadow-sm" title="Won">+</span>
         )}
@@ -220,12 +249,17 @@ function GameListItem({ g, cachedHashes, onSelect }) {
 }
 
 export default function ReviewPanel({
+  onBack,
   onLoadFen,
   onEvaluationChange,
   onLoadBadge,
   onOrientationChange,
   onPlayersChange,
   onUsernameChange,
+  onBoardVisibilityChange,
+  onSelectedMoveChange,
+  onMobileTimelineChange,
+  boardOrientation = 'white',
   addToast,
 }) {
   const [savedReview] = useState(loadSavedReview);
@@ -238,6 +272,7 @@ export default function ReviewPanel({
   const [evaluationGraph, setEvaluationGraph] = useState(savedReview?.evaluationGraph || null);
   const [isLoadingGraph, setIsLoadingGraph] = useState(false);
   const [viewMode, setViewMode] = useState(savedReview?.viewMode === 'moves' ? 'moves' : 'overview');
+  const [showMobileOverview, setShowMobileOverview] = useState(false);
   const [selectedMoveIndex, setSelectedMoveIndex] = useState(
     savedReview
       ? Math.max(0, Math.min(savedReview.selectedMoveIndex || 0, savedReview.reviews.length - 1))
@@ -263,6 +298,15 @@ export default function ReviewPanel({
 
   // ── Review Cache State ──
   const [cachedHashes, setCachedHashes] = useState(new Set());
+  const pgnMoveSquares = useMemo(() => {
+    if (!pgn) return [];
+    const game = new Chess();
+    game.loadPgn(pgn);
+    return game.history({ verbose: true }).map((move) => ({
+      from_square: move.from,
+      to_square: move.to,
+    }));
+  }, [pgn]);
 
   useEffect(() => () => {
     reviewAbortController.current?.abort();
@@ -272,8 +316,19 @@ export default function ReviewPanel({
   }, []);
 
   useEffect(() => {
+    onBoardVisibilityChange?.(Boolean(isLoading || reviews?.length));
+  }, [isLoading, reviews, onBoardVisibilityChange]);
+
+  useEffect(() => {
     if (!savedReview) return;
-    onOrientationChange?.(savedReview.gameMetadata?.playerColor || 'white');
+    const savedPlayerColor = getGameMetadata(
+      savedReview.pgn,
+      savedReview.gameMetadata?.playerColor,
+      null,
+      savedReview.summary,
+      chesscomUser,
+    ).playerColor;
+    onOrientationChange?.(savedPlayerColor);
     if (
       savedReview.summary
       || savedReview.gameMetadata?.players
@@ -296,7 +351,12 @@ export default function ReviewPanel({
     const savedMove = savedReview.reviews[selectedMoveIndex];
     if (savedMove) {
       onLoadFen?.(savedMove.fen);
-      onLoadBadge?.({ square: savedMove.to_square, quality: savedMove.quality });
+      onLoadBadge?.({
+        square: savedMove.to_square || pgnMoveSquares[selectedMoveIndex]?.to_square,
+        from_square: savedMove.from_square || pgnMoveSquares[selectedMoveIndex]?.from_square,
+        to_square: savedMove.to_square || pgnMoveSquares[selectedMoveIndex]?.to_square,
+        quality: savedMove.quality,
+      });
     }
   }, [
     savedReview,
@@ -306,6 +366,8 @@ export default function ReviewPanel({
     onLoadBadge,
     onOrientationChange,
     onPlayersChange,
+    pgnMoveSquares,
+    chesscomUser,
   ]);
 
   useEffect(() => {
@@ -439,11 +501,13 @@ export default function ReviewPanel({
     );
     onLoadBadge?.({
       square: move.to_square,
+      from_square: move.from_square || pgnMoveSquares[selectedMoveIndex]?.from_square,
+      to_square: move.to_square || pgnMoveSquares[selectedMoveIndex]?.to_square,
       quality: move.quality,
       bestMove: position?.bestMove,
       playedMove: position?.playedMove,
     });
-  }, [evaluationGraph, selectedMoveIndex, reviews, onEvaluationChange, onLoadBadge]);
+  }, [evaluationGraph, selectedMoveIndex, reviews, onEvaluationChange, onLoadBadge, pgnMoveSquares]);
 
   // Client-side Text-to-Speech (Web Speech API)
   const speakExplanation = useCallback((text) => {
@@ -530,7 +594,15 @@ export default function ReviewPanel({
     onEvaluationChange?.(null);
 
     try {
-      let data = await reviewGame(pgnToReview.trim(), playerColorPreference, chesscomUser);
+      const requestedMetadata = getGameMetadata(
+        pgnToReview.trim(),
+        playerColorPreference,
+        gameDetails,
+        null,
+        chesscomUser,
+      );
+      const userColor = requestedMetadata.playerColor;
+      let data = await reviewGame(pgnToReview.trim(), userColor, chesscomUser);
       let locallyDetectedOpening = null;
       if (abortController.signal.aborted) return;
 
@@ -544,7 +616,7 @@ export default function ReviewPanel({
         locallyDetectedOpening = analysis.openingName;
         setOpeningName(analysis.openingName);
         setProgress({ current: analysis.moves.length, total: analysis.moves.length, stage: 'coaching' });
-        data = await generateCoaching(pgnToReview.trim(), analysis.moves);
+        data = await generateCoaching(pgnToReview.trim(), analysis.moves, userColor);
       }
 
       if (abortController.signal.aborted) return;
@@ -552,8 +624,13 @@ export default function ReviewPanel({
       setSummary(data.summary || null);
       setOpeningName(data.openingName || locallyDetectedOpening || null);
       setCommentaryProvider(data.provider || null);
-      const color = playerColorPreference || data.player_color || 'white';
-      const metadata = getGameMetadata(pgnToReview.trim(), color, gameDetails, data.summary);
+      const metadata = getGameMetadata(
+        pgnToReview.trim(),
+        data.player_color || userColor,
+        gameDetails,
+        data.summary,
+        chesscomUser,
+      );
       setGameMetadata(metadata);
       setViewMode('overview'); // Open Game Overview
 
@@ -564,10 +641,7 @@ export default function ReviewPanel({
         setSelectedMoveIndex(0);
         setShowResultPopup(data.reviews.length === 1);
         onLoadFen?.(data.reviews[0].fen);
-        onLoadBadge?.({
-          square: data.reviews[0].to_square,
-          quality: data.reviews[0].quality,
-        });
+        onLoadBadge?.({ square: data.reviews[0].to_square, quality: data.reviews[0].quality });
       }
 
       // Show cached toast and refresh cached hashes
@@ -607,7 +681,9 @@ export default function ReviewPanel({
 
   const handleSelectRecentGame = (g) => {
     setPgn(g.pgn);
-    const preferredColor = g.user_is_white ? 'white' : 'black';
+    const preferredColor = typeof g.user_is_white === 'boolean'
+      ? g.user_is_white ? 'white' : 'black'
+      : null;
     executeReview(g.pgn, preferredColor, g);
   };
 
@@ -617,14 +693,24 @@ export default function ReviewPanel({
     if (reviews?.[index]) {
       onLoadFen?.(reviews[index].fen);
       onLoadBadge?.({
-        square: reviews[index].to_square,
+        square: reviews[index].to_square || pgnMoveSquares[index]?.to_square,
+        from_square: reviews[index].from_square || pgnMoveSquares[index]?.from_square,
+        to_square: reviews[index].to_square || pgnMoveSquares[index]?.to_square,
         quality: reviews[index].quality,
         bestMove: evaluationGraph?.[index]?.bestMove,
         playedMove: evaluationGraph?.[index]?.playedMove,
       });
       speakExplanation(reviews[index].explanation);
     }
-  }, [reviews, evaluationGraph, onLoadFen, onLoadBadge, speakExplanation]);
+  }, [reviews, evaluationGraph, onLoadFen, onLoadBadge, speakExplanation, pgnMoveSquares]);
+
+  useEffect(() => {
+    onMobileTimelineChange?.(
+      reviews?.length
+        ? { reviews, selectedIndex: selectedMoveIndex, onSelectMove: handleMoveSelect }
+        : null,
+    );
+  }, [reviews, selectedMoveIndex, handleMoveSelect, onMobileTimelineChange]);
 
   // Keyboard navigation for moves (Left Arrow / Right Arrow)
   useEffect(() => {
@@ -643,6 +729,13 @@ export default function ReviewPanel({
   }, [reviews, selectedMoveIndex, viewMode, handleMoveSelect]);
 
   const selectedMove = reviews && selectedMoveIndex !== null ? reviews[selectedMoveIndex] : null;
+  useEffect(() => {
+    const isBlackMove = selectedMove?.num?.match(/^\d+\.\.\./);
+    onSelectedMoveChange?.(
+      selectedMove ? { ...selectedMove, color: isBlackMove ? 'black' : 'white' } : null,
+    );
+  }, [selectedMove, onSelectedMoveChange]);
+
   const commentaryProviderLabel = commentaryProvider === 'ollama'
     ? 'Ollama (Local)'
     : commentaryProvider
@@ -663,6 +756,7 @@ export default function ReviewPanel({
     setShowResultPopup(false);
     setError(null);
     setViewMode('overview');
+    setShowMobileOverview(false);
     onEvaluationChange?.(null);
     onLoadBadge?.(null);
   }, [onEvaluationChange, onLoadBadge]);
@@ -673,7 +767,9 @@ export default function ReviewPanel({
         title="AI Game Review Coach"
         icon={<FileText size={16} />}
         variant="review"
-        className={reviews?.length ? 'flex h-[calc(100vh-120px)] min-h-[560px] flex-col' : ''}
+        className={reviews?.length
+          ? 'mobile-review-results-window flex h-auto min-h-0 flex-col md:h-[calc(100vh-120px)] md:min-h-[560px]'
+          : ''}
         contentClassName={reviews?.length ? 'flex min-h-0 flex-1 flex-col' : ''}
         actions={reviews && (
           <button
@@ -891,6 +987,7 @@ export default function ReviewPanel({
                       />
                     </div>
                   )}
+                  <ChessTip />
                 </div>
                 <SkeletonLoader lines={4} />
               </motion.div>
@@ -1098,7 +1195,7 @@ export default function ReviewPanel({
                     animate={{ opacity: 1, y: 0 }}
                     className="flex min-h-0 flex-1 flex-col gap-2"
                   >
-                    <div className="max-h-[140px] flex-shrink-0 overflow-y-auto">
+                    <div className="hidden max-h-[140px] flex-shrink-0 overflow-y-auto md:block">
                       {selectedMove && <CoachCommentary move={selectedMove} />}
                     </div>
 
@@ -1119,7 +1216,7 @@ export default function ReviewPanel({
                         isLoading={isLoadingGraph}
                         compact
                       />
-                      <div className="flex items-center justify-between rounded-xl border border-border-glass bg-bg-surface/80 px-3 py-1">
+                      <div className="mobile-review-navigation flex items-center justify-between rounded-xl border border-border-glass bg-bg-surface/80 px-2 py-1 md:px-3">
                         <div className="flex items-center gap-1">
                           <button
                             onClick={() => handleMoveSelect(0)}
@@ -1144,6 +1241,17 @@ export default function ReviewPanel({
                             <span className="ml-1 font-normal text-text-muted">({selectedMove.num})</span>
                           )}
                         </span>
+                        {/* <button
+                          type="button"
+                          onClick={() => onOrientationChange?.(
+                            boardOrientation === 'white' ? 'black' : 'white',
+                          )}
+                          title="Flip board"
+                          aria-label="Flip board"
+                          className="h-10 w-10 flex-shrink-0 rounded-lg border border-white/10 bg-white/5 text-white transition-colors hover:bg-white/10"
+                        >
+                          <RotateCcw size={17} className="mx-auto" />
+                        </button> */}
                         <div className="flex items-center gap-1">
                           <button
                             onClick={() => handleMoveSelect(Math.min(reviews.length - 1, selectedMoveIndex + 1))}
@@ -1171,20 +1279,120 @@ export default function ReviewPanel({
           </AnimatePresence>
         </div>
       </WindowFrame>
+      {reviews?.length > 0 && !isLoading && (
+        <nav className="mobile-review-action-bar md:hidden" aria-label="Game review controls">
+          <button type="button" onClick={onBack} className="mobile-review-action-button">
+            <ArrowLeft size={15} aria-hidden="true" />
+            <span>Back</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setViewMode('overview');
+              setShowMobileOverview(true);
+            }}
+            className="mobile-review-action-button"
+          >
+            <BarChart2 size={15} aria-hidden="true" />
+            <span>Overview</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleAnalyzeAnotherGame}
+            className="mobile-review-action-button"
+          >
+            <RefreshCw size={15} aria-hidden="true" />
+            <span>Analyze</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onOrientationChange?.(
+              boardOrientation === 'white' ? 'black' : 'white',
+            )}
+            className="mobile-review-action-button"
+          >
+            <RotateCcw size={15} aria-hidden="true" />
+            <span>Flip</span>
+          </button>
+        </nav>
+      )}
+      {showMobileOverview && reviews?.length > 0 && (
+        <div className="mobile-review-overview-overlay md:hidden">
+          <section
+            className="mobile-review-overview-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="mobile-review-overview-title"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <h2 id="mobile-review-overview-title" className="text-base font-semibold text-white">
+                Game Overview
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowMobileOverview(false)}
+                className="rounded-lg border border-white/10 bg-white/5 p-2 text-slate-300"
+                aria-label="Close overview"
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
+            {summary ? (
+              <>
+                <div className="grid grid-cols-2 gap-2">
+                  {[
+                    { name: summary.white_player || 'White', color: 'White', accuracy: summary.white_accuracy },
+                    { name: summary.black_player || 'Black', color: 'Black', accuracy: summary.black_accuracy },
+                  ].map((player) => (
+                    <div key={player.color} className="rounded-xl border border-white/10 bg-white/5 p-3">
+                      <div className="truncate text-xs text-slate-300">{player.name}</div>
+                      <div className="mt-1 text-lg font-bold tabular-nums text-white">
+                        {player.accuracy ?? '—'}
+                        {player.accuracy != null && '%'}
+                      </div>
+                      <div className="text-[10px] text-slate-500">{player.color} accuracy</div>
+                    </div>
+                  ))}
+                </div>
+                {(openingName || commentaryProviderLabel) && (
+                  <div className="space-y-1 text-xs text-slate-400">
+                    {openingName && <div>Opening: {openingName}</div>}
+                    {commentaryProviderLabel && <div>Commentary: {commentaryProviderLabel}</div>}
+                  </div>
+                )}
+              </>
+            ) : (
+              <p className="text-sm text-slate-400">Overview stats are unavailable for this review.</p>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode('moves');
+                setShowMobileOverview(false);
+              }}
+              className="w-full rounded-lg border border-white/10 bg-white/5 py-2.5 text-xs font-semibold text-white"
+            >
+              Close / Moves
+            </button>
+          </section>
+        </div>
+      )}
       {showResultPopup && viewMode === 'moves' && (
-        <GameResultModal
-          metadata={gameMetadata}
-          onClose={() => setShowResultPopup(false)}
-          onReviewAgain={() => {
-            setViewMode('moves');
-            handleMoveSelect(0);
-            setShowResultPopup(false);
-          }}
-          onBackToOverview={() => {
-            setShowResultPopup(false);
-            setViewMode('overview');
-          }}
-        />
+        <div className="hidden md:block">
+          <GameResultModal
+            metadata={gameMetadata}
+            onClose={() => setShowResultPopup(false)}
+            onReviewAgain={() => {
+              setViewMode('moves');
+              handleMoveSelect(0);
+              setShowResultPopup(false);
+            }}
+            onBackToOverview={() => {
+              setShowResultPopup(false);
+              setViewMode('overview');
+            }}
+          />
+        </div>
       )}
     </>
   );

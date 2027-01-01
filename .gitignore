@@ -3,3 +3,6 @@
 *.db
 __pycache__/
 *.py[cod]
+
+/flask-vite-hybrid-deploy
+flask-vite-hybrid-deploy.zip
